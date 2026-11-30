@@ -9,11 +9,11 @@ Choose a recipe for the source you want to measure. TURTLE does not download or 
 | [GnuTLS 3.8.14](https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz) | `implementations/gnutls/`; release tarball with `configure`, Make, and development files for nettle, GMP, libtasn1, libidn2, p11-kit and any other dependencies reported by `configure` | The [recipe](gnutls/build.sh) and [bridge](gnutls/implementation.cpp) link both roles. Server-first greetings require GnuTLS early start and are not supported with mTLS. The bridge does not report the S2 server timing endpoint. |
 | [Mbed TLS 4.3.0](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-4.3.0) | `implementations/mbedtls/`; CMake | [library build recipe](mbedtls/build.sh) only; no benchmark bridge. |
 
-Unpack the source directly in the specified directory: for example, GnuTLS's configure script should be at `implementations/gnutls/configure`. For an example that has both a recipe and a bridge, run the following from the TURTLE repository root. Substitute `gnutls` for `wolfssl` to build GnuTLS. The selection tool leaves edited submission files alone.
+Unpack the source directly in the specified directory: for example, GnuTLS's configure script should be at `implementations/gnutls/configure`. For an example that has both a recipe and a bridge, run the following from the TURTLE repository root. Substitute `gnutls` for `wolfssl` to build GnuTLS. The [selection tool](../../../tools/README.md#prepare-an-implementation) leaves edited submission files alone.
 
 ```sh
 job=$(mktemp -d)/build
-tools/init-submission-example.sh wolfssl &&
+./tools/prepare-implementation.sh wolfssl &&
   ./bench.sh --build-only --out "$job"
 ```
 

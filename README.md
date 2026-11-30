@@ -24,7 +24,7 @@ Select the example bridge, build both roles, and measure the client's handshake.
 
 ```sh
 work=$(mktemp -d)
-tools/init-submission-example.sh openssl &&
+./tools/prepare-implementation.sh openssl &&
   ./bench.sh --build-only --out "$work/build" &&
   ./bench.sh --run-from "$work/build" --out "$work/s0" \
     --scenario S0 --role client --auth server --repetitions 3
@@ -97,4 +97,4 @@ The exchange column continues from `SF`, using the client flight for the chosen 
 
 **Timing vs. task success.** A bridge that cannot send a server-first greeting must report S2/S4 as unsupported. A bridge can also complete S2 without identifying the socket read that delivered the end of the `CF` record. In that case TURTLE leaves the server interval blank rather than timing the greeting write or TLS accept return. For every task, both roles must still finish the authenticated handshake and verify the required exchange, even if the timer stopped earlier.
 
-[Port a TLS implementation and read the measurements](docs/submission.md) · [Choose a library example](docs/examples/submissions/README.md) · `./bench.sh --help`
+[Port a TLS implementation and read the measurements](docs/submission.md) · [Choose a library example](docs/examples/submissions/README.md) · [Use the helper tools](tools/README.md) · `./bench.sh --help`

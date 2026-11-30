@@ -2,7 +2,7 @@
 set -eu
 export LC_ALL=C
 fail() { printf '%s\n' "$2" >&2; exit "$1"; }
-[ "$#" -ge 3 ] || fail 2 'usage: submission-build.sh ROOT FRAMEWORK_BUILD JOB_DIR [native build arguments...]'
+[ "$#" -ge 3 ] || fail 2 'usage: build-implementation.sh ROOT FRAMEWORK_BUILD JOB_DIR [native build arguments...]'
 root=$(realpath -e -- "$1")
 framework=$(realpath -e -- "$2")
 job=$(realpath -m -- "$3")
@@ -21,7 +21,15 @@ mkdir -p -- "$job"
 exec 9>>"$job/lock"
 flock -n 9 || fail 2 "Submission build is already running: $job"
 fingerprint() {
-    cmake "-DTREE=$1" "-DRECORD=$2" -P "$root/tools/submission-fingerprint.cmake"
+    # GNU tar streams the archive through its output filter and reports errors
+    # from either program. A plain sh pipeline would hide a tar read failure.
+    digest=$(tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+        --exclude-vcs --dereference --use-compress-program=sha256sum -cf - -C "$1" .) ||
+        fail 1 "Could not fingerprint $1"
+    digest=${digest%% *}
+    case $digest in *[!0-9a-f]*) digest=;; esac
+    [ "${#digest}" = 64 ] || fail 1 "Could not fingerprint $1: invalid SHA-256 output"
+    printf '%s\n' "$digest" > "$2"
 }
 work=$job/work
 prefix=$job/prefix
@@ -63,7 +71,7 @@ fi
 if [ -e "$job/reuse.sha256" ] || [ -L "$job/reuse.sha256" ]; then
     [ -z "${TURTLE_USE_MODULE-}" ] || [ "$TURTLE_USE_MODULE" = "$(cat "$job/module.txt")" ] ||
         fail 2 "The build is already linked for a different module; select with --use in a fresh build job"
-    sh "$root/tools/submission-receipt.sh" verify "$job"
+    sh "$root/tools/reuse-build.sh" verify "$job"
     exit
 fi
 scan=$(mktemp -d -- "$job/link.XXXXXXXX")
@@ -77,5 +85,5 @@ if [ -e "$job/runtime" ] || [ -L "$job/runtime" ]; then
 fi
 mv -T -- "$scan/runtime" "$job/runtime"
 unset CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH LIBRARY_PATH LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT
-cmake "-DROOT=$root" "-DFRAMEWORK=$framework" "-DJOB=$job" "-DSCAN=$scan" -P "$root/tools/submission-link.cmake"
-sh "$root/tools/submission-receipt.sh" seal "$job"
+cmake "-DROOT=$root" "-DFRAMEWORK=$framework" "-DJOB=$job" "-DSCAN=$scan" -P "$root/tools/link-roles.cmake"
+sh "$root/tools/reuse-build.sh" seal "$job"

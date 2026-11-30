@@ -1,13 +1,63 @@
 #!/bin/sh
-# Explicitly select a complete recipe and bridge without changing native sources.
+# Check the submission slot or select a complete example without editing native sources.
 set -eu
 umask 077
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-starter=$root/tools/submission-starter
 slot=$root/implementations
 reject() { printf '%s\n' "$*" >&2; exit 2; }
-[ "$#" = 1 ] || reject 'Usage: tools/init-submission-example.sh NAME (see docs/examples/submissions/README.md)'
+usage() {
+    printf '%s\n' 'Usage: tools/prepare-implementation.sh NAME | --check' \
+        '  NAME     Install a complete example (such as openssl) into an untouched slot.' \
+        '  --check  Check that both submission inputs were prepared; make no changes.' \
+        'See docs/examples/submissions/README.md.'
+}
+
+# Exact bytes of the two shipped inputs. Keep in sync with those inputs when
+# editing the templates; this works for both Git checkouts and source archives.
+is_starter() {
+    case $1 in
+        build.sh) expected=61fc6b17fec7361d885572deef4fa63387f760701cf324f7878dcba1e0ed5846;;
+        implementation.cpp) expected=c280a0fbdad54328a1e38af88655a185076175c667b36aaab73975cef888037c;;
+    esac
+    digest=$(sha256sum < "$2") || reject "Cannot fingerprint implementations/$1."
+    digest=${digest%% *}
+    case $digest in *[!0-9a-f]*) reject "Cannot fingerprint implementations/$1.";; esac
+    [ "${#digest}" = 64 ] || reject "Cannot fingerprint implementations/$1."
+    [ "$digest" = "$expected" ]
+}
+
+check_inputs() {
+    ready=yes
+    for file in build.sh implementation.cpp; do
+        if [ ! -f "$slot/$file" ]; then
+            printf 'Missing submission input: implementations/%s\n' "$file" >&2
+        elif [ "$file" = build.sh ] && [ ! -x "$slot/$file" ]; then
+            printf '%s\n' 'Recipe is not executable: chmod +x implementations/build.sh' >&2
+        elif is_starter "$file" "$slot/$file"; then
+            printf 'Starter: implementations/%s still contains the shipped template.\n' "$file" >&2
+        else
+            continue
+        fi
+        ready=no
+    done
+    [ "$ready" = yes ] || reject \
+        'Edit the indicated files for your TLS library, then run ./bench.sh --build-only.
+Or select an example: tools/prepare-implementation.sh openssl (native source must be supplied separately).
+See implementations/README.md. No build or benchmark was started.'
+}
+
+[ "$#" = 1 ] || { usage >&2; exit 2; }
 case $1 in
+    --help) usage; exit 0;;
+    --check) check_inputs; exit 0;;
+    # Release and test gate: confirm this is the pristine shipped slot.
+    --is-starter)
+        [ -d "$slot" ] && [ ! -L "$slot" ] || exit 1
+        for file in build.sh implementation.cpp; do
+            [ -f "$slot/$file" ] && [ ! -L "$slot/$file" ] &&
+                is_starter "$file" "$slot/$file" || exit 1
+        done
+        exit 0;;
     ''|-*|*[!a-zA-Z0-9_-]*) reject 'Invalid example name. See docs/examples/submissions/README.md.';;
 esac
 name=$1
@@ -17,8 +67,6 @@ example=$root/docs/examples/submissions/$name
 for file in build.sh implementation.cpp; do
     [ -f "$example/$file" ] && [ ! -L "$example/$file" ] ||
         reject "'$name' does not include $file. See docs/examples/submissions/README.md or write your own bridge."
-    [ -f "$starter/$file" ] && [ ! -L "$starter/$file" ] ||
-        reject "Shipped starter missing: tools/submission-starter/$file. Restore it before selecting an example."
 done
 [ -d "$slot" ] && [ ! -L "$slot" ] ||
     reject 'implementations/ must be a real directory, not a symlink.'
@@ -33,7 +81,7 @@ occupied() { [ -e "$1" ] || [ -L "$1" ]; }
 check_slot() {
     for file in build.sh implementation.cpp; do
         if [ -L "$file" ] || { [ -e "$file" ] &&
-            { [ ! -f "$file" ] || ! cmp -s -- "$starter/$file" "$file"; }; }; then
+            { [ ! -f "$file" ] || ! is_starter "$file" "$file"; }; }; then
             reject "Keeping implementations/$file: it is not the untouched starter. Save your work elsewhere before selecting an example."
         fi
     done
@@ -86,7 +134,7 @@ for file in build.sh implementation.cpp; do
         mv -nT -- "$file" "$stage/old/$file"
         old=$stage/old/$file
         [ ! -L "$old" ] && [ -f "$old" ] &&
-            cmp -s -- "$starter/$file" "$old" ||
+            is_starter "$file" "$old" ||
             reject "implementations/$file changed during selection; not replacing it."
     fi
     mv -nT -- "$stage/new/$file" "$file"

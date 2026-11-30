@@ -38,7 +38,7 @@ usage() {
         '       --rtt-ms adds half of N ms per direction; --loss-pct drops packets with probability N% in each direction.' \
         '       --timeout-ms is the per-attempt limit including TCP setup, TLS and app I/O (default 65000 ms).' \
         '       Defaults: S3, client, server authentication, 5 warm-ups, 2 samples, zero added RTT and loss, TCP_NODELAY on.' \
-        '       Edit implementations/build.sh and implementation.cpp or run tools/init-submission-example.sh openssl.' \
+        '       Edit implementations/build.sh and implementation.cpp or run ./tools/prepare-implementation.sh openssl.' \
         '       Build cache: XDG_CACHE_HOME/turtle; runs: XDG_DATA_HOME/turtle/runs (or ~/.cache and ~/.local/share).' \
         '       Override with TURTLE_BUILD_DIR or TURTLE_OUTPUT_DIR.'
 }
@@ -109,7 +109,7 @@ run_locked() {
     # to a sealed binary. The checker owns hashing until it can exec.
     set -- "$role" "$scenario" "$auth" "$warmups" "$repetitions" "$credentials" "$rtt" "$loss"
     if [ -n "$timeout_ms" ]; then set -- "$@" "$timeout_ms"; fi
-    exec env --default-signal=INT,TERM sh "$root/tools/submission-receipt.sh" \
+    exec env --default-signal=INT,TERM sh "$root/tools/reuse-build.sh" \
         run "$build" "$area" "$destination" "$@"
 }
 lock_build() {
@@ -149,31 +149,8 @@ if [ -n "$run_from" ]; then
     fi
     run_locked "$old/build" "$area" "$new"
 fi
-# A distribution has editable starters, not a benchmarkable TLS submission.
-# Check each file before creating a job, even when the other half is ready.
-ready=yes
-for name in build.sh implementation.cpp; do
-    input=$root/implementations/$name
-    if [ ! -f "$input" ]; then
-        echo "Missing submission input: implementations/$name" >&2
-    elif [ "$name" = build.sh ] && [ ! -x "$input" ]; then
-        echo 'Recipe is not executable: chmod +x implementations/build.sh' >&2
-    elif cmp -s -- "$root/tools/submission-starter/$name" "$input"; then
-        echo "Starter: implementations/$name still contains the shipped template." >&2
-    else
-        case $? in
-            1) continue;;  # Different content: let the real build check it.
-            *) echo "Cannot compare implementations/$name with its starter in tools/submission-starter/." >&2;;
-        esac
-    fi
-    ready=no
-done
-if [ "$ready" = no ]; then
-    printf '%s\n' 'Edit the indicated files for your TLS library, then run ./bench.sh --build-only.' \
-        'Or select an example: tools/init-submission-example.sh openssl (native source must be supplied separately).' \
-        'See implementations/README.md. No build or benchmark was started.' >&2
-    exit 2
-fi
+# A fresh build needs a customized recipe and bridge; reusing a build does not.
+"$root/tools/prepare-implementation.sh" --check
 slot=$(realpath -e -- "$root/implementations")
 fw=${TURTLE_BUILD_DIR:-$(default_build_dir)}
 fw=$(realpath -m -- "$fw")
@@ -196,7 +173,7 @@ fi
 printf 'Submission: %s/implementations\nResults: %s\n' "$root" "$out"
 cmake -S "$root" -B "$fw" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build "$fw" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}" --target turtle-submission-roles turtle-submission-job
-"$root/tools/submission-build.sh" "$root" "$fw" "$out/build" "$@"
+"$root/tools/build-implementation.sh" "$root" "$fw" "$out/build" "$@"
 if [ -n "$build_only" ]; then
     printf 'Build only: %s/build/bin/{client,server}; no connections were started.\n' "$out"
     exit 0

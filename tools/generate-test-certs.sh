@@ -2,7 +2,7 @@
 # Disposable benchmark CA; refuses to replace an existing directory.
 set -eu
 umask 077
-dir=${1:?usage: issue-test-leaves.sh NEW_DIRECTORY [openssl]}
+dir=${1:?usage: generate-test-certs.sh NEW_DIRECTORY [openssl]}
 ossl=${2:-openssl}
 mkdir -p "$(dirname "$dir")"
 mkdir "$dir"
