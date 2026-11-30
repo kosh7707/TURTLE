@@ -2,11 +2,11 @@
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <cstring>
 #include <new>
-#include <poll.h>
 #include <sys/socket.h>
 
 struct turtle_tls {
@@ -49,10 +49,8 @@ static ssize_t transmit(gnutls_transport_ptr_t context, const void *bytes, size_
 }
 
 static int wait_readable(gnutls_transport_ptr_t context, unsigned timeout_ms) {
-    pollfd fd{static_cast<turtle_tls *>(context)->fd, POLLIN, 0};
-    if (timeout_ms > 30000)
-        timeout_ms = 30000;
-    return poll(&fd, 1, static_cast<int>(timeout_ms));
+    const auto fd = static_cast<std::intptr_t>(static_cast<turtle_tls *>(context)->fd);
+    return gnutls_system_recv_timeout(reinterpret_cast<gnutls_transport_ptr_t>(fd), timeout_ms);
 }
 
 static ssize_t plain_receive(gnutls_transport_ptr_t context, void *bytes, size_t len) {

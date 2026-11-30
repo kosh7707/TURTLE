@@ -42,13 +42,16 @@ The last command shows the phase, attempt, status, elapsed nanoseconds, wall-tim
 | `--auth` | `server`, `mtls`, or `both` | server |
 | `--rtt-ms`, `--loss-pct` | Added round-trip delay and per-direction packet-loss probability, alone or together | 0 ms, 0% on the same veth |
 | `--warmups`, `--repetitions` | Full-task warm-ups and subsequent **attempts**, each at least 1 | 5, 2 |
+| `--timeout-ms` | Maximum time per warm-up or sample, including TCP setup, TLS and the app exchange | 65,000 ms |
 
 Reuse the **same linked build** for a different question: how long does it take the server to handle a request and send the reply with mutual authentication, 20 ms added RTT and 1% loss?
 
 ```sh
 ./bench.sh --run-from "$work/build" --out "$work/s3" --scenario S3 --role server \
-  --auth mtls --rtt-ms 20 --loss-pct 1 --repetitions 100
+  --auth mtls --rtt-ms 20 --loss-pct 1 --repetitions 100 --timeout-ms 120000
 cat "$work/s3/cases.csv" "$work/s3/runs/mtls-S3-server/network.csv"
 ```
+
+Set the same timeout for comparable runs. A timeout ends that case and produces no latency sample; any remaining attempts are not started. An older linked build retains its original fixed timeouts; link a fresh job to use `--timeout-ms`.
 
 [Port a TLS implementation and read the measurements](docs/submission.md) · [Choose a library example](docs/examples/submissions/README.md) · `./bench.sh --help`

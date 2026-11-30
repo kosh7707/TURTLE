@@ -573,7 +573,9 @@ struct Network::State {
   // Don't charge packets still queued from warm-up to the measured interval.
   // A queue that never drains is missing counter evidence, not zero drops.
   std::array<Qdisc, 2> drain() const {
-    const auto deadline = Clock::now() + 200ms + std::chrono::nanoseconds(delay_ns);
+    // Delayed data and its ACK can still be draining across both directions.
+    // This is an evidence guard outside the connection attempt, not its timeout.
+    const auto deadline = Clock::now() + 2s + 8 * std::chrono::nanoseconds(delay_ns);
     do {
       auto current = readback();
       if (!current[0].backlog_packets && !current[1].backlog_packets)

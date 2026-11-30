@@ -145,6 +145,16 @@ inline void assess_measurement(const Case &c, const Record &measured,
     result.state = "passed";
 }
 
+inline Result failed_roles(const Record &client, const Record &server) {
+  const auto &cs = client.at("status"), &ss = server.at("status");
+  Result r;
+  r.state = cs == "unsupported" || ss == "unsupported" ? "unsupported" :
+            cs == "unavailable" || ss == "unavailable" ? "insufficient_evidence" : "failed";
+  r.task_success = "0";
+  r.reason = "client:" + cs + ":" + client.at("reason") + "; server:" + ss + ":" + server.at("reason");
+  return r;
+}
+
 inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
                      const fs::path &build, const std::vector<fs::path> &libs,
                      pid_t client_pid, pid_t server_pid) {
@@ -152,32 +162,27 @@ inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
   try {
     const auto base = [&](std::string side) { return (dir / (id + "." + side)).string(); };
     const auto client = read_role(base("client") + ".csv"), server = read_role(base("server") + ".csv");
-    const auto &cs = client.at("status"), &ss = server.at("status");
-    if (cs != "passed" || ss != "passed") {
-      result.state = cs == "unsupported" || ss == "unsupported" ? "unsupported" :
-                     cs == "unavailable" || ss == "unavailable" ? "insufficient_evidence" : "failed";
-      result.task_success = "0";
-      result.reason = "client:" + cs + ":" + client.at("reason") + "; server:" + ss + ":" + server.at("reason");
-      return result;
-    }
-    check_application(base("client") + ".app.csv", c.scenario, false);
-    check_application(base("server") + ".app.csv", c.scenario, true);
-    result.task_success = "1";
+    if (client.at("status") != "passed" || server.at("status") != "passed") return failed_roles(client,server);
     evidence(number<pid_t>(client.at("pid")) == client_pid && number<pid_t>(server.at("pid")) == server_pid,
              "role PID changed");
     evidence(client.at("remote_port") == server.at("local_port") && client.at("local_port") == server.at("remote_port") &&
              number<unsigned>(client.at("local_port")) > 0 && number<unsigned>(server.at("local_port")) > 0, "unmatched TCP connection");
-    const std::string tcp = std::getenv("TURTLE_TCP_NODELAY") && std::string_view(std::getenv("TURTLE_TCP_NODELAY")) == "off" ? "0" : "1";
-    evidence(client.at("tcp_nodelay") == tcp && server.at("tcp_nodelay") == tcp, "socket TCP_NODELAY mismatch");
     for (const auto &side : {"client","server"}) {
       const auto &r = std::string_view(side) == "client" ? client : server;
-      evidence(process_maps(base(side) + ".maps", build / "bin" / side, libs) == MapsState::matched, "linked library not verified in role maps");
       evidence(r.at("tls13") == "1" && r.at("resumed") == "0" && r.at("early_data") == "0", "fresh TLS 1.3 session not confirmed");
       if (std::string_view(side) == "client" || c.auth == "mtls")
         evidence(r.at("peer_cert_present") == "1" && r.at("peer_verified") == "1", "peer authentication not confirmed");
     }
     if (c.scenario == "S2" || c.scenario == "S4")
       evidence(server.at("server_first") == "1", "server-first greeting path not confirmed");
+    check_application(base("client") + ".app.csv", c.scenario, false);
+    check_application(base("server") + ".app.csv", c.scenario, true);
+    result.task_success = "1";
+
+    const std::string tcp = std::getenv("TURTLE_TCP_NODELAY") && std::string_view(std::getenv("TURTLE_TCP_NODELAY")) == "off" ? "0" : "1";
+    evidence(client.at("tcp_nodelay") == tcp && server.at("tcp_nodelay") == tcp, "socket TCP_NODELAY mismatch");
+    for (const auto &side : {"client","server"})
+      evidence(process_maps(base(side) + ".maps", build / "bin" / side, libs) == MapsState::matched, "linked library not verified in role maps");
     const auto &peer = c.role == "server" ? client : server;
     evidence(peer.at("wall_status") == "not_collected" && peer.at("pmu_status") == "not_collected" &&
              peer.at("transport_status") == "not_collected" && peer.at("wall_ns").empty() && peer.at("cycles").empty() &&

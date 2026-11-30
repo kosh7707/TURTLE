@@ -88,19 +88,13 @@ sockaddr_in address(const char *host, string_view port) {
   return a;
 }
 
-void set_timeouts(int fd) {
-  const timeval timeout{30, 0};
-  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0 ||
-      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) != 0)
-    io_failure("tcp_set_timeout");
-}
-
+// The controller bounds the entire attempt, including blocked TCP or TLS calls.
+// A second, per-syscall timer would cut off a longer selected budget early.
 Socket listener(const sockaddr_in &a) {
   Socket fd(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
   int enabled = 1;
   if (setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof enabled) != 0)
     io_failure("tcp_set_reuseaddr");
-  set_timeouts(fd.get());
   if (bind(fd.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a) != 0 ||
       listen(fd.get(), 1) != 0)
     io_failure("tcp_listen");
@@ -118,7 +112,6 @@ Socket connect_socket(const sockaddr_in &a, int listening_fd) {
     return Socket(fd);
   } else {
     Socket fd(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
-    set_timeouts(fd.get());
     if (connect(fd.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a) != 0)
       io_failure("tcp_connect");
     return fd;
@@ -484,7 +477,6 @@ struct Role {
     Outcome result;
     try {
       auto fd = connect_socket(target, listening ? listening->get() : -1);
-      set_timeouts(fd.get());
       effective = configure_tcp(fd.get(), nodelay);
       local = socket_port(fd.get(), true);
       remote = socket_port(fd.get(), false);
@@ -568,7 +560,7 @@ struct Role {
     } catch (const std::exception &e) {
       std::fprintf(stderr, "%s %s: evidence: %s\n", role, id.c_str(), e.what());
     }
-    response("DONE");
+    response(passed ? "DONE" : "ERROR");
     return keep_running;
   }
 };

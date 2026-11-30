@@ -9,11 +9,12 @@ inline const Fields result_columns{
 };
 
 struct Summary {
-  unsigned attempted = 0, successes = 0, verified = 0, wall = 0, cycles = 0;
+  unsigned attempted = 0, successes = 0, verified = 0, wall = 0, cycles = 0, timed_out = 0;
   std::string state = "passed", reason;
   void issue(const std::string &new_state, const std::string &why) {
     const auto rank = [](const std::string &s) {
-      return s == "passed" ? 0 : s == "insufficient_evidence" ? 1 : s == "unsupported" ? 2 : 3;
+      return s == "passed" ? 0 : s == "insufficient_evidence" ? 1 :
+             s == "unsupported" ? 2 : s == "timeout" ? 3 : 4;
     };
     if (rank(new_state) > rank(state)) { state = new_state; reason = why; }
   }
@@ -43,6 +44,7 @@ public:
       row.at("network_state") = sample ? (network_ok ? "verified" : "unverified") : "not_sample";
       if (sample) {
         ++summary.attempted;
+        summary.timed_out += row.at("state") == "timeout";
         summary.successes += row.at("task_success") == "1";
         if (!network_ok) {
           if (row.at("state") == "passed") {

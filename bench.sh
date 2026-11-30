@@ -28,7 +28,7 @@ default_output_dir() {
 }
 usage() {
     printf '%s\n' "Usage: $0 [--scenario S0|S1|S2|S3|S4|all] [--role client|server|both] [--auth server|mtls|both]" \
-        '       [--rtt-ms N] [--loss-pct N] [--warmups N] [--repetitions N] [--tcp-nodelay on|off]' \
+        '       [--rtt-ms N] [--loss-pct N] [--warmups N] [--repetitions N] [--timeout-ms N] [--tcp-nodelay on|off]' \
         '       [--out NEW_DIRECTORY] [--credentials DIR] [--use MODULE] [-- NATIVE_ARGS...]' \
         "       $0 --build-only [--out NEW_DIRECTORY | --resume PREVIOUS_OUTPUT] [--use MODULE] [-- NATIVE_ARGS...]" \
         "       $0 --run-from BUILD_JOB [--out NEW_RUN] [run options]" \
@@ -36,6 +36,7 @@ usage() {
         '       --resume reuses an already staged native build; pass the same native arguments.' \
         '       --run-from runs a linked build without rebuilding it.' \
         '       --rtt-ms adds half of N ms per direction; --loss-pct drops packets with probability N% in each direction.' \
+        '       --timeout-ms is the per-attempt limit including TCP setup, TLS and app I/O (default 65000 ms).' \
         '       Defaults: S3, client, server authentication, 5 warm-ups, 2 samples, zero added RTT and loss, TCP_NODELAY on.' \
         '       Edit implementations/build.sh and implementation.cpp or run tools/init-submission-example.sh openssl.' \
         '       Build cache: XDG_CACHE_HOME/turtle; runs: XDG_DATA_HOME/turtle/runs (or ~/.cache and ~/.local/share).' \
@@ -44,12 +45,12 @@ usage() {
 case ${1-} in -h|--help) usage; exit 0;; esac
 role=client scenario=S3 auth=server warmups=5 repetitions=2 rtt=0 loss=0
 out= credentials= resume= build_only= run_options= nodelay=on
-run_from= use_option=
+run_from= use_option= timeout_ms=
 while [ "$#" != 0 ]; do
     case $1 in
       --) shift; break;;
       --build-only) build_only=yes; shift; continue;;
-      --role|--scenario|--auth|--warmups|--repetitions|--credentials|--tcp-nodelay|--rtt-ms|--loss-pct) run_options=yes;;
+      --role|--scenario|--auth|--warmups|--repetitions|--credentials|--tcp-nodelay|--rtt-ms|--loss-pct|--timeout-ms) run_options=yes;;
     esac
     [ "$#" -ge 2 ] || { usage >&2; exit 2; }
     case $1 in
@@ -57,6 +58,15 @@ while [ "$#" != 0 ]; do
       --warmups) warmups=$2;; --repetitions) repetitions=$2;; --out) out=$2;;
       --tcp-nodelay) nodelay=$2;;
       --rtt-ms) rtt=$2;; --loss-pct) loss=$2;;
+      --timeout-ms)
+        case $2 in
+            ''|*[!0-9]*) echo '--timeout-ms expects an integer from 1 to 2147483647 ms' >&2; exit 2;;
+        esac
+        # Strip leading zeroes before the range check and pass a canonical integer.
+        timeout_ms=${2#"${2%%[!0]*}"}
+        [ -n "$timeout_ms" ] && [ "${#timeout_ms}" -le 10 ] &&
+            [ "$timeout_ms" -le 2147483647 ] ||
+            { echo '--timeout-ms expects an integer from 1 to 2147483647 ms' >&2; exit 2; };;
       --resume) resume=$2;;
       --run-from) [ -n "$2" ] || { usage >&2; exit 2; }; run_from=$2;;
       --use) use_option=yes; TURTLE_USE_MODULE=$2; export TURTLE_USE_MODULE;;
@@ -97,9 +107,10 @@ run_locked() {
     export TURTLE_TCP_NODELAY=$nodelay
     # Verify with trusted checkout code before handing this PID (and lock)
     # to a sealed binary. The checker owns hashing until it can exec.
+    set -- "$role" "$scenario" "$auth" "$warmups" "$repetitions" "$credentials" "$rtt" "$loss"
+    if [ -n "$timeout_ms" ]; then set -- "$@" "$timeout_ms"; fi
     exec env --default-signal=INT,TERM sh "$root/tools/submission-receipt.sh" \
-        run "$build" "$area" "$destination" \
-        "$role" "$scenario" "$auth" "$warmups" "$repetitions" "$credentials" "$rtt" "$loss"
+        run "$build" "$area" "$destination" "$@"
 }
 lock_build() {
     [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/lock" ] && [ ! -L "$1/lock" ] &&

@@ -10,12 +10,19 @@ build=$(realpath -e -- "$2") || exit 2
 shift 2
 case $mode in
     seal|verify) [ "$#" = 0 ] || exit 2;;
-    run) [ "$#" = 10 ] || exit 2;;
+    run) [ "$#" = 10 ] || [ "$#" = 11 ] || exit 2;;
     *) exit 2;;
 esac
 bad() { echo "Incomplete, changed, or relocated submission build: $build (use a freshly linked build job)" >&2; exit 2; }
 case "$build" in *'
 '*) bad;; esac
+receipt=$build/reuse.sha256
+version=turtle-submission-reuse-v3
+if [ "$mode" != seal ]; then
+    [ -f "$receipt" ] && [ ! -L "$receipt" ] &&
+        IFS= read -r version < "$receipt" || bad
+    case $version in turtle-submission-reuse-v2|turtle-submission-reuse-v3) ;; *) bad;; esac
+fi
 for dir in runtime bin prefix; do
     [ -d "$build/$dir" ] && [ ! -L "$build/$dir" ] || bad
 done
@@ -95,7 +102,11 @@ setsid sh -c 'cd -- "$1"; shift; exec sha256sum -- "$@"' sha256sum \
 reader=$!
 wait_worker "$reader" || bad
 {
-    printf '%s\n' 'turtle-submission-reuse-v2' "$build"
+    printf '%s\n' "$version" "$build"
+    # A version-only edit to a v2 receipt cannot opt an old controller in.
+    if [ "$version" = turtle-submission-reuse-v3 ]; then
+        printf '%s\n' 'timeout-policy=attempt-deadline-v1'
+    fi
     cat -- "$state/prefix.sha256" "$state/files.sha256"
 } > "$state/computed"
 check_stop
@@ -111,12 +122,18 @@ case $mode in
         pending=
         ;;
     verify|run)
-        [ -f "$build/reuse.sha256" ] && [ ! -L "$build/reuse.sha256" ] &&
-            cmp -s -- "$state/computed" "$build/reuse.sha256" || bad
+        [ -f "$receipt" ] && [ ! -L "$receipt" ] && cmp -s -- "$state/computed" "$receipt" || bad
         ;;
 esac
 check_stop
 if [ "$mode" = run ]; then
+    if [ "$version" = turtle-submission-reuse-v2 ]; then
+        if [ "$#" = 11 ]; then
+            echo '--timeout-ms is not supported by this legacy build; run --build-only in a fresh job.' >&2
+            exit 2
+        fi
+        echo 'Legacy build: using its original fixed timeouts. Build a fresh job to use --timeout-ms.' >&2
+    fi
     tool_path=/usr/sbin:/usr/bin:/sbin:/bin
     for utility in unshare ip tc ping; do
         PATH=$tool_path command -v "$utility" >/dev/null 2>&1 ||

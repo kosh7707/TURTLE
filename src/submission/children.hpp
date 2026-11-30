@@ -1,6 +1,7 @@
 #pragma once
 #include "submission/network.hpp"
 #include "submission/control_fd.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -8,8 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
+#include <optional>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
@@ -45,7 +48,12 @@ inline std::array<Fd,2> control_socket() {
   return {Fd(fds[0]),Fd(fds[1])};
 }
 using Clock = std::chrono::steady_clock;
-inline auto deadline() { return Clock::now() + std::chrono::seconds(65); }
+inline auto startup_deadline() { return Clock::now() + std::chrono::seconds(65); }
+inline auto shutdown_deadline() { return Clock::now() + std::chrono::seconds(3); }
+class RoleDeadlineExpired final : public std::runtime_error {
+public:
+  RoleDeadlineExpired() : std::runtime_error("role_deadline_exceeded") {}
+};
 inline void exec_args(const std::vector<std::string> &args) {
   std::vector<char*> argv;
   for (const auto &s : args) argv.push_back(const_cast<char*>(s.c_str()));
@@ -59,6 +67,34 @@ inline void own_parent(pid_t parent) {
 class RoleProcess {
   pid_t pid_ = -1;
   Fd channel_;
+  std::string partial_;
+  static void wait_for(pollfd *channels, nfds_t count, Clock::time_point until) {
+    using namespace std::chrono;
+    for (;;) {
+      check_stop();
+      const auto left = until - Clock::now();
+      if (left <= Clock::duration::zero()) throw RoleDeadlineExpired{};
+      // Check cancellation periodically without rounding a short deadline up to 200 ms.
+      const int wait_ms = static_cast<int>(std::min(ceil<milliseconds>(left), milliseconds(200)).count());
+      const int n = poll(channels, count, wait_ms);
+      if (n == 0 || (n < 0 && errno == EINTR)) continue;
+      syscheck(n > 0, "poll role");
+      if (Clock::now() >= until) throw RoleDeadlineExpired{};
+      return;
+    }
+  }
+  std::optional<std::string> take_line() {
+    for (;;) {
+      char ch;
+      const auto n = recv(channel_.get(), &ch, 1, MSG_DONTWAIT);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return std::nullopt;
+      if (n != 1) throw std::runtime_error("role exited before reporting its result");
+      if (ch == '\n') return std::exchange(partial_, {});
+      if (partial_.size() >= 32) throw std::runtime_error("invalid role response");
+      partial_ += ch;
+    }
+  }
 public:
   RoleProcess(const Network &net, bool server, const std::vector<std::string> &args,
               const std::filesystem::path &errors) {
@@ -90,45 +126,59 @@ public:
     channel_ = std::move(ends[0]);
   }
   RoleProcess(const RoleProcess &) = delete;
-  ~RoleProcess() {
+  ~RoleProcess() { terminate(); }
+  void terminate() noexcept {
     if (pid_ > 0) {
       kill(pid_, SIGKILL);
       int status;
       while (waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
+      pid_ = -1;
     }
   }
   pid_t pid() const { return pid_; }
-  void send(std::string line) {
+  void send(std::string line, Clock::time_point until) {
     line += '\n';
-    ssize_t n;
-    do { check_stop(); n = write(channel_.get(), line.data(), line.size()); } while (n < 0 && errno == EINTR);
-    syscheck(n == static_cast<ssize_t>(line.size()), "send role command");
-  }
-  std::string read_line(Clock::time_point until) const {
-    std::string line;
-    for (;;) {
-      check_stop();
-      if (Clock::now() >= until) throw std::runtime_error("role_deadline_exceeded");
-      pollfd p{channel_.get(), POLLIN, 0};
-      int n = poll(&p, 1, 200);
-      if (n == 0 || (n < 0 && errno == EINTR)) continue;
-      syscheck(n >= 0, "poll role");
-      char ch;
-      n = read(channel_.get(), &ch, 1);
-      if (n < 0 && errno == EINTR) continue;
-      if (n != 1) throw std::runtime_error("role exited before reporting its result");
-      if (ch == '\n') return line;
-      if (line.size() >= 32) throw std::runtime_error("invalid role response");
-      line += ch;
+    for (size_t sent = 0; sent < line.size();) {
+      pollfd p{channel_.get(), POLLOUT, 0};
+      wait_for(&p, 1, until);
+      const auto n = ::send(channel_.get(), line.data() + sent, line.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+      syscheck(n > 0, "send role command");
+      sent += static_cast<size_t>(n);
     }
   }
-  void expect(const std::string &word, Clock::time_point until) const {
-    if (read_line(until) != word) throw std::runtime_error("expected role response: " + word);
+  using Pending = std::array<RoleProcess *,2>;
+  // Consume one reply per role in any order. A partial line on one socket
+  // must not hide a terminal error on the other.
+  static std::pair<size_t,std::string> next_reply(Pending &pending, Clock::time_point until) {
+    std::array<pollfd,2> fds{};
+    for (size_t i=0; i<pending.size(); ++i)
+      fds[i] = {pending[i] ? pending[i]->channel_.get() : -1, POLLIN, 0};
+    for (;;) {
+      wait_for(fds.data(), fds.size(), until);
+      std::exception_ptr unreadable;
+      for (size_t i=0; i<pending.size(); ++i) {
+        if (!fds[i].revents) continue;
+        std::optional<std::string> word;
+        // If both are ready, prefer a complete report over a broken channel.
+        try { word = pending[i]->take_line(); }
+        catch (const std::runtime_error &) { unreadable = std::current_exception(); continue; }
+        if (!word) continue;
+        if (Clock::now() >= until) throw RoleDeadlineExpired{};
+        pending[i] = nullptr;
+        return {i,std::move(*word)};
+      }
+      if (unreadable) std::rethrow_exception(unreadable);
+    }
+  }
+  void expect(const std::string &word, Clock::time_point until) {
+    Pending self{this,nullptr};
+    if (next_reply(self,until).second != word) throw std::runtime_error("expected role response: " + word);
   }
   void finish() {
-    send("QUIT");
+    auto until = shutdown_deadline();
+    send("QUIT", until);
     int status = 0;
-    auto until = Clock::now() + std::chrono::seconds(3);
     for (;;) {
       check_stop();
       auto n = waitpid(pid_, &status, WNOHANG);
