@@ -14,15 +14,16 @@ Benchmark a TLS 1.3 implementation on Linux. Supply its source and a small bridg
 From the repository root, prepare the pinned OpenSSL source. If you already have this source in `implementations/openssl/`, skip the download and extraction.
 
 ```sh
-work=$(mktemp -d)
-curl -fL -o "$work/openssl.tar.gz" https://codeload.github.com/openssl/openssl/tar.gz/2d1c10a592677ff34cdf60bd59c431d835a1fc26 &&
+download=$(mktemp -d)
+curl -fL -o "$download/openssl.tar.gz" https://codeload.github.com/openssl/openssl/tar.gz/2d1c10a592677ff34cdf60bd59c431d835a1fc26 &&
   mkdir implementations/openssl &&
-  tar -xzf "$work/openssl.tar.gz" --strip-components=1 -C implementations/openssl
+  tar -xzf "$download/openssl.tar.gz" --strip-components=1 -C implementations/openssl
 ```
 
 Select the example bridge, build both roles, and measure the client's handshake. The build can take several minutes. The five warm-up connections do not count toward the three requested samples.
 
 ```sh
+work=$(mktemp -d)
 tools/init-submission-example.sh openssl &&
   ./bench.sh --build-only --out "$work/build" &&
   ./bench.sh --run-from "$work/build" --out "$work/s0" \
@@ -37,7 +38,7 @@ The last command shows the phase, attempt, status, elapsed nanoseconds, wall-tim
 
 | Option | Choices | Default |
 |---|---|---|
-| `--scenario` | S0 handshake; S1 client request; S2 server-first greeting; S3 request/reply; S4 greeting plus request/reply; or `all` | S3 |
+| [`--scenario`](#task-flows-and-timing) | S0 handshake; S1 client sends; S2 server greets; S3 request/reply; S4 greeting and request/reply; or `all` | S3 |
 | `--role` | `client`, `server`, or `both` (separate cases, never simultaneous instrumentation) | client |
 | `--auth` | `server`, `mtls`, or `both` | server |
 | `--rtt-ms`, `--loss-pct` | Added round-trip delay and per-direction packet-loss probability, alone or together | 0 ms, 0% on the same veth |
@@ -53,5 +54,47 @@ cat "$work/s3/cases.csv" "$work/s3/runs/mtls-S3-server/network.csv"
 ```
 
 Set the same timeout for comparable runs. A timeout ends that case and produces no latency sample; any remaining attempts are not started. An older linked build retains its original fixed timeouts; link a fresh job to use `--timeout-ms`.
+
+## Task flows and timing
+
+TURTLE has five tasks, **S0–S4**. For each, choose which side to measure (client or server) and how to authenticate (server authentication or mutual TLS). Mutual TLS (mTLS) changes the handshake messages, not the task. Each task calls for a full certificate-based TLS 1.3 handshake on a fresh TCP connection, without resumption or client 0-RTT. The flows below show the case without a HelloRetryRequest.
+
+### Reading the handshake
+
+| TLS item | Client → server | Server → client |
+|---|---|---|
+| Hello | `CH` = ClientHello | `SH` = ServerHello |
+| EncryptedExtensions | — | `EE` |
+| CertificateRequest | — | `CR` |
+| Certificate | `CC` | `SC` |
+| CertificateVerify | `CCV` | `SCV` |
+| Finished | `CF` | `SF` |
+| Compatibility ChangeCipherSpec record | `CCCS?` | `SCCS?` |
+| Application data | `CAD` = client request (`ping`) | `SAD` = server data: greeting `SAD₁` (`hello`) or reply `SAD₂` (`pong`). The CSV logs use `SAD1` and `SAD2`. |
+
+| Authentication (`--auth`) | From ClientHello through server Finished | Client flight after `SF` |
+|---|---|---|
+| Server authentication (`server`) | `CH → SH → SCCS? → (EE, SC, SCV, SF)` | `CCCS? → CF` |
+| Mutual TLS (`mtls`) | `CH → SH → SCCS? → (EE, CR, SC, SCV, SF)` | `CCCS? → (CC, CCV, CF)` |
+
+`→` means “before”; parentheses group consecutive messages from one sender. These are protocol sequences, not per-message timings or boundaries of TLS records or TCP packets. In particular, `SH` is plaintext and `EE` is encrypted: they cannot share a TLS record, even if they arrive in one TCP segment. [TLS 1.3 record boundaries](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.1).
+
+`?` means the compatibility record is conditional, not that an observation is missing. CCS is **not** a TLS 1.3 handshake message. In the flow shown, if `CH.legacy_session_id` is nonempty, the server must send `SCCS` immediately after `SH`. [TLS 1.3 middlebox compatibility mode](https://www.rfc-editor.org/rfc/rfc9846.html#appendix-E.4).
+
+### What each task measures
+
+The exchange column continues from `SF`, using the client flight for the chosen authentication mode. The timer starts earlier: just before the measured side's first call that drives TLS, **after** TCP connection and session setup. For an S2 client that call is a TLS read. A write accepted by local TLS does not mean the peer has received it.
+
+| Task | Exchange after `SF` | Client timer stops when… | Server timer stops when… |
+|---|---|---|---|
+| **S0 · Handshake** | Client sends its final flight. No application data. | Local TLS connect returns success. | Local TLS accept returns success. |
+| **S1 · Client sends** | Client: final flight → `CAD`. | TLS accepts the last byte of `CAD` for writing. | The server has read and verified all of `CAD`. |
+| **S2 · Server greets** | Server: `SAD₁`.<br>Client: final flight, without waiting for `SAD₁`. | A TLS read returns the **last byte** of `SAD₁`. | A local socket read returns the last byte of the protected TLS record that completes the verified `CF`. |
+| **S3 · Request/reply** | Client: final flight → `CAD`. Server replies with `SAD₂`. | A TLS read first returns any **reply** data. | TLS accepts the last byte of `SAD₂` for writing. |
+| **S4 · Greeting and request/reply** | Server: `SAD₁ → SAD₂`.<br>Client: final flight → `CAD`. Only `SAD₂` waits for `CAD`. | A TLS read first returns a byte of **`SAD₂`**, not `SAD₁`. | TLS accepts the last byte of `SAD₂` for writing. |
+
+**Greeting vs. reply.** In S2/S4 the server offers the greeting after sending `SF`, without waiting for `CF`; the client sends its final flight without waiting for the greeting. There is no fixed wire order between `SAD₁` and `CF`. [TLS 1.3 permits this even with mTLS](https://www.rfc-editor.org/rfc/rfc9846.html#section-2): the greeting is not proof that the server has already authenticated the client. In S3/S4 TURTLE sends the **reply** only after the server finishes its handshake, completes the required authentication and verifies the entire request.
+
+**Timing vs. task success.** A bridge that cannot send a server-first greeting must report S2/S4 as unsupported. A bridge can also complete S2 without identifying the socket read that delivered the end of the `CF` record. In that case TURTLE leaves the server interval blank rather than timing the greeting write or TLS accept return. For every task, both roles must still finish the authenticated handshake and verify the required exchange, even if the timer stopped earlier.
 
 [Port a TLS implementation and read the measurements](docs/submission.md) · [Choose a library example](docs/examples/submissions/README.md) · `./bench.sh --help`

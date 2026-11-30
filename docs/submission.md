@@ -52,15 +52,7 @@ For `--credentials DIR`, provide `ca.crt`, `server.crt` and `server.key`, plus `
 
 ## Scenarios and timing boundaries
 
-The clock starts on the selected role just before its first TLS handshake or application operation, after TCP connection and session setup. It includes time waiting for the network. CPU cycles count user-space execution on the local connection thread. The two hardware counter reads bracket the wall timestamps; they are not simultaneous and can include a small amount of boundary overhead. Multiplexed counts are not scaled into estimates. The other role executes and validates the exchange without a timer, counters or transport hooks.
-
-| Task | Exchange | Client timing ends at | Server timing ends at |
-|---|---|---|---|
-| S0 | Handshake only | Local handshake completion | Local handshake completion |
-| S1 | Client sends `ping` | TLS accepts the whole request | Full request verified |
-| S2 | Server sends `hello` before waiting for client Finished | Read returning the last byte of the greeting | Local socket read returning the last byte of the protected record that completes client Finished |
-| S3 | Client sends `ping`, server replies `pong` | First read returning reply data | TLS accepts the whole reply |
-| S4 | Server-first `hello`, then request/reply | First read returning **reply**, not greeting, data | TLS accepts the whole reply |
+See [Task flows and timing](../README.md#task-flows-and-timing) for the five exchanges and their client and server endpoints. Wall time includes time waiting for the network; CPU cycles count user-space execution on the local connection thread. The two hardware counter reads bracket the wall timestamps; they are not simultaneous and can include a small amount of boundary overhead. Multiplexed counts are not scaled into estimates. The other role executes and validates the exchange without a timer, counters or transport hooks.
 
 In S2 server measurements, TURTLE matches the reported offset to a record boundary and uses the timestamp of the matching local read return, not the callback time, handshake return, or packet arrival time. Missing or ambiguous evidence leaves the interval blank even when the exchange succeeds. A verified wall time does not require a cycle count.
 

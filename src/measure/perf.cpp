@@ -9,23 +9,9 @@
 #endif
 
 namespace turtle::measure {
-const char *name(CycleStatus status) noexcept {
-  switch (status) {
-  case CycleStatus::not_collected:
-    return "not_collected";
-  case CycleStatus::unsupported:
-    return "unsupported";
-  case CycleStatus::available:
-    return "available";
-  case CycleStatus::missing:
-    return "missing";
-  }
-  return "missing";
-}
-
-void ThreadCycles::unavailable(CycleStatus status, const char *reason) noexcept {
-  status_ = status;
-  reason_ = reason;
+void ThreadCycles::unavailable(CycleDiagnostic diagnostic) noexcept {
+  status_ = diagnostic.status;
+  reason_ = diagnostic.reason;
 }
 
 #ifndef TURTLE_NO_PMU
@@ -44,7 +30,7 @@ ThreadCycles::ThreadCycles(bool requested) noexcept {
 
   owner_tid_ = syscall(SYS_gettid);
   if (owner_tid_ <= 0) {
-    unavailable(CycleStatus::unsupported, "counter_thread_unknown");
+    unavailable(cycle_diagnostic::counter_thread_unknown);
     return;
   }
 
@@ -59,9 +45,8 @@ ThreadCycles::ThreadCycles(bool requested) noexcept {
   fd_ = static_cast<int>(syscall(SYS_perf_event_open, &attr, 0, -1, -1,
                                  PERF_FLAG_FD_CLOEXEC));
   if (fd_ < 0) {
-    unavailable(CycleStatus::unsupported,
-                errno == EACCES || errno == EPERM ? "cycles_open_denied"
-                                                 : "cycles_open_failed");
+    unavailable(errno == EACCES || errno == EPERM ? cycle_diagnostic::cycles_open_denied
+                                                 : cycle_diagnostic::cycles_open_failed);
     return;
   }
   status_ = CycleStatus::available;
@@ -79,7 +64,7 @@ CycleSnapshot ThreadCycles::snapshot() noexcept {
   CycleSnapshot out;
   out.tid = syscall(SYS_gettid);
   if (out.tid != owner_tid_) {
-    unavailable(CycleStatus::missing, "counter_thread_mismatch");
+    unavailable(cycle_diagnostic::counter_thread_mismatch);
     return {};
   }
 
@@ -92,11 +77,11 @@ CycleSnapshot ThreadCycles::snapshot() noexcept {
   out.read_end_ns = clock_ns();
 
   if (!out.read_begin_ns || out.read_end_ns < out.read_begin_ns) {
-    unavailable(CycleStatus::missing, "counter_read_clock_failed");
+    unavailable(cycle_diagnostic::counter_read_clock_failed);
     return {};
   }
   if (bytes != sizeof(data) || data[2] > data[1]) {
-    unavailable(CycleStatus::missing, "cycles_read_failed");
+    unavailable(cycle_diagnostic::cycles_read_failed);
     return {};
   }
   out.cycles = data[0];
@@ -107,7 +92,7 @@ CycleSnapshot ThreadCycles::snapshot() noexcept {
 #else
 ThreadCycles::ThreadCycles(bool requested) noexcept {
   if (requested)
-    unavailable(CycleStatus::unsupported, "pmu_not_built");
+    unavailable(cycle_diagnostic::pmu_not_built);
 }
 ThreadCycles::~ThreadCycles() = default;
 CycleSnapshot ThreadCycles::snapshot() noexcept { return {}; }

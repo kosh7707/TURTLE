@@ -295,18 +295,27 @@ struct Qdisc {
   std::uint32_t drops = 0, backlog_packets = 0;
 };
 
-const rtattr *attribute(const void *start, std::size_t length, unsigned type) {
-  const auto *a = static_cast<const rtattr *>(start);
-  while (RTA_OK(a, length)) {
-    if ((a->rta_type & NLA_TYPE_MASK) == type)
-      return a;
-    const auto step = static_cast<std::size_t>(RTA_ALIGN(a->rta_len));
-    if (step > length)
-      break;
-    a = RTA_NEXT(a, length);
+template <std::size_t Count> class QdiscAttributes {
+  std::array<const rtattr *, Count> fields_{};
+
+public:
+  QdiscAttributes(const void *start, std::size_t length) {
+    const auto *p = static_cast<const char *>(start);
+    while (length) {
+      constexpr const char *invalid = "malformed qdisc attributes";
+      require(length >= sizeof(rtattr), invalid);
+      const auto *a = reinterpret_cast<const rtattr *>(p);
+      const auto step = static_cast<std::size_t>(RTA_ALIGN(a->rta_len));
+      require(a->rta_len >= sizeof(rtattr) && step <= length, invalid);
+      const auto type = static_cast<unsigned>(a->rta_type & NLA_TYPE_MASK);
+      if (type < Count && !fields_[type])
+        fields_[type] = a;
+      p += step;
+      length -= step;
+    }
   }
-  return nullptr;
-}
+  const rtattr *operator[](unsigned type) const { return fields_[type]; }
+};
 
 template <typename T> T read_value(const rtattr *a) {
   require(a && RTA_PAYLOAD(a) >= sizeof(T), "missing or short qdisc attribute");
@@ -315,58 +324,56 @@ template <typename T> T read_value(const rtattr *a) {
   return v;
 }
 
-Qdisc parse_netem(const nlmsghdr *message, std::int64_t expected_delay,
-                  double expected_loss) {
-  const auto *info = static_cast<const tcmsg *>(NLMSG_DATA(message));
-  require(info->tcm_handle == handle, "unexpected veth qdisc handle");
-  const auto *attrs = TCA_RTA(info);
-  const auto length = TCA_PAYLOAD(message);
-  const auto *kind = attribute(attrs, length, TCA_KIND);
-  require(kind && RTA_PAYLOAD(kind) == sizeof("netem") &&
-              std::memcmp(RTA_DATA(kind), "netem", sizeof("netem")) == 0,
-          "veth root qdisc is not netem");
-  const auto *options = attribute(attrs, length, TCA_OPTIONS);
+bool matches_loss(std::uint32_t applied, double requested_pct) {
+  if (requested_pct == 0) return applied == 0;
+  if (requested_pct == 100) return applied == max_probability;
+  const double target = requested_pct * max_probability / 100.0;
+  return applied != 0 && std::abs(applied - target) <= 1.0;
+}
+
+Qdisc verified_netem_settings(const rtattr *options, std::int64_t expected_delay,
+                              double expected_loss) {
   const auto base = read_value<tc_netem_qopt>(options);
-  const auto *extra = static_cast<const char *>(RTA_DATA(options)) + RTA_ALIGN(sizeof base);
-  const auto extra_len = RTA_PAYLOAD(options) - RTA_ALIGN(sizeof base);
-  const auto *latency = attribute(extra, extra_len, TCA_NETEM_LATENCY64);
+  constexpr auto base_size = RTA_ALIGN(sizeof(base));
+  require(RTA_PAYLOAD(options) >= base_size, "malformed qdisc attributes");
+  const QdiscAttributes<TCA_NETEM_MAX + 1> extra(
+      static_cast<const char *>(RTA_DATA(options)) + base_size, RTA_PAYLOAD(options) - base_size);
+  const auto *latency = extra[TCA_NETEM_LATENCY64];
   Qdisc q;
   if (latency)
     q.delay_ns = read_value<std::int64_t>(latency);
   else
     require(expected_delay == 0 && base.latency == 0, "kernel does not expose exact applied delay");
-  const auto *correlation = attribute(extra, extra_len, TCA_NETEM_CORR);
+  const auto *correlation = extra[TCA_NETEM_CORR];
   if (correlation)
     require(read_value<tc_netem_corr>(correlation).loss_corr == 0, "netem loss is correlated");
-  require(!attribute(extra, extra_len, TCA_NETEM_LOSS), "netem loss is not random");
-  const auto *jitter = attribute(extra, extra_len, TCA_NETEM_JITTER64);
-  const auto *ecn = attribute(extra, extra_len, TCA_NETEM_ECN);
-  const auto *rate = attribute(extra, extra_len, TCA_NETEM_RATE);
-  const auto *reorder = attribute(extra, extra_len, TCA_NETEM_REORDER);
-  const auto *corrupt = attribute(extra, extra_len, TCA_NETEM_CORRUPT);
+  require(!extra[TCA_NETEM_LOSS], "netem loss is not random");
+  const auto *jitter = extra[TCA_NETEM_JITTER64];
+  const auto *ecn = extra[TCA_NETEM_ECN];
+  const auto *rate = extra[TCA_NETEM_RATE];
+  const auto *reorder = extra[TCA_NETEM_REORDER];
+  const auto *corrupt = extra[TCA_NETEM_CORRUPT];
   require(base.gap == 0 && base.duplicate == 0 && base.jitter == 0 &&
               (!jitter || read_value<std::int64_t>(jitter) == 0) &&
               (!ecn || read_value<std::uint32_t>(ecn) == 0) &&
               (!rate || read_value<tc_netem_rate>(rate).rate == 0) &&
-              !attribute(extra, extra_len, TCA_NETEM_RATE64) &&
+              !extra[TCA_NETEM_RATE64] &&
               (!reorder || read_value<tc_netem_reorder>(reorder).probability == 0) &&
               (!corrupt || read_value<tc_netem_corrupt>(corrupt).probability == 0) &&
-              !attribute(extra, extra_len, TCA_NETEM_SLOT),
+              !extra[TCA_NETEM_SLOT],
           "veth qdisc has unexpected impairments");
   q.loss = base.loss;
-  const double target = expected_loss * max_probability / 100.0;
   require(q.delay_ns == expected_delay && base.limit == queue_limit &&
-              (expected_loss == 0.0 ? q.loss == 0 :
-               expected_loss == 100.0 ? q.loss == max_probability :
-               q.loss != 0 && std::abs(q.loss - target) <= 1.0),
+              matches_loss(q.loss, expected_loss),
           "kernel netem settings do not match the request");
+  return q;
+}
 
-  const auto *stats = attribute(attrs, length, TCA_STATS2);
+void read_packet_counters(const rtattr *stats, Qdisc &q) {
   require(stats, "kernel did not report qdisc statistics");
-  const auto *fields = RTA_DATA(stats);
-  const auto sizes = RTA_PAYLOAD(stats);
-  const auto *long_packets = attribute(fields, sizes, TCA_STATS_PKT64);
-  const auto *basic = attribute(fields, sizes, TCA_STATS_BASIC);
+  const QdiscAttributes<TCA_STATS_MAX + 1> fields(RTA_DATA(stats), RTA_PAYLOAD(stats));
+  const auto *long_packets = fields[TCA_STATS_PKT64];
+  const auto *basic = fields[TCA_STATS_BASIC];
   if (long_packets) {
     q.sent = read_value<std::uint64_t>(long_packets);
   } else {
@@ -377,9 +384,23 @@ Qdisc parse_netem(const nlmsghdr *message, std::int64_t expected_delay,
                 sizeof short_packets);
     q.sent = short_packets;
   }
-  const auto queue = read_value<gnet_stats_queue>(attribute(fields, sizes, TCA_STATS_QUEUE));
+  const auto queue = read_value<gnet_stats_queue>(fields[TCA_STATS_QUEUE]);
   q.drops = queue.drops;
   q.backlog_packets = queue.qlen;
+}
+
+Qdisc parse_netem(const nlmsghdr *message, std::int64_t expected_delay,
+                  double expected_loss) {
+  const auto *info = static_cast<const tcmsg *>(NLMSG_DATA(message));
+  require(info->tcm_handle == handle, "unexpected veth qdisc handle");
+  const QdiscAttributes<TCA_MAX + 1> attrs(TCA_RTA(info), TCA_PAYLOAD(message));
+  const auto *kind = attrs[TCA_KIND];
+  require(kind && RTA_PAYLOAD(kind) == sizeof("netem") &&
+              std::memcmp(RTA_DATA(kind), "netem", sizeof("netem")) == 0,
+          "veth root qdisc is not netem");
+
+  auto q = verified_netem_settings(attrs[TCA_OPTIONS], expected_delay, expected_loss);
+  read_packet_counters(attrs[TCA_STATS2], q);
   return q;
 }
 

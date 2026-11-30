@@ -1,6 +1,6 @@
 #include "submission/endpoints.hpp"
 #include "submission/control_fd.hpp"
-#include "submission/process_maps.hpp"
+#include "submission/role_evidence_writer.hpp"
 #include "submission/role_measure.hpp"
 
 #include <turtle/implementation.hpp>
@@ -11,17 +11,19 @@
 #include <cerrno>
 #include <charconv>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fcntl.h>
-#include <fstream>
 #include <memory>
 #include <linux/tcp.h>
 #include <sys/ioctl.h>
 #include <cstddef>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -34,6 +36,11 @@ namespace fs = std::filesystem;
 using std::string_view;
 using turtle::submission::Interval;
 using turtle::submission::TransportTrace;
+using turtle::submission::role_evidence::EvidenceFiles;
+using turtle::submission::role_evidence::EvidenceWriter;
+using turtle::submission::role_evidence::Publication;
+using turtle::submission::role_evidence::enqueue_live_maps;
+using turtle::submission::role_evidence::publication_status;
 constexpr bool server = TURTLE_SUBMISSION_SERVER == 1;
 constexpr const char *role = server ? "server" : "client";
 constexpr string_view cad = "ping", sad1 = "hello", sad2 = "pong";
@@ -41,6 +48,8 @@ constexpr string_view cad = "ping", sad1 = "hello", sad2 = "pong";
 struct Outcome {
   const char *status = "passed";
   const char *reason = "";
+
+  bool passed() const noexcept { return status == string_view("passed"); }
 };
 
 void require(bool ok, const char *what) {
@@ -141,7 +150,13 @@ void check_unused_transport(int fd) {
       size < offsetof(tcp_info, tcpi_data_segs_out) + sizeof info.tcpi_data_segs_out ||
       ioctl(fd, TIOCOUTQ, &pending) != 0)
     throw Outcome{"unavailable", "cannot_verify_clean_transport"};
-  if (info.tcpi_data_segs_in || info.tcpi_data_segs_out || info.tcpi_bytes_received || pending)
+  // Linux can count the peer's FIN as one received byte without a data segment.
+  // TCP_CLOSE_WAIT's TCP_INFO value is not named in <linux/tcp.h>.
+  constexpr unsigned tcp_close_wait = 8;
+  const bool fin_only = info.tcpi_state == tcp_close_wait &&
+                        info.tcpi_bytes_received == 1 && !info.tcpi_data_segs_in;
+  if (info.tcpi_data_segs_in || info.tcpi_data_segs_out ||
+      (info.tcpi_bytes_received && !fin_only) || pending)
     throw Outcome{"failed", "payload_before_first_tls_call"};
 }
 
@@ -394,9 +409,7 @@ public:
   }
 
   void run(turtle_tls *tls, TransportTrace *client_finished) {
-    const bool request = scenario_ == '1' || scenario_ == '3' || scenario_ == '4';
-    const bool greeting = scenario_ == '2' || scenario_ == '4';
-    const bool reply = scenario_ == '3' || scenario_ == '4';
+    const auto [request, greeting, reply] = turtle::submission::scenario_shape(scenario_);
     if (!server && scenario_ == '2')
       receive(tls, sad1, "SAD1");
     handshake(tls, server && greeting, client_finished);
@@ -419,32 +432,120 @@ public:
       throw Outcome{"failed", "app_log_overflow"};
   }
 
-  void write_app(std::ostream &out) const { app_.write(out); }
+  struct Evidence {
+    AppLog app;
+    Interval::Evidence timing;
+    turtle_session_info session;
+    bool server_first;
 
-  void write_timing(std::ostream &out) const { interval_.write(out); }
-
-  void write_session(std::ostream &out) const {
-    const auto s = session_.value_or(turtle_session_info{-1, -1, -1, -1, -1});
-    for (const auto value : {s.tls13, s.resumed, s.early_data,
-                             s.peer_cert_present, s.peer_verified}) {
-      if (value >= 0)
-        out << value;
-      out << ',';
+    void write_session(std::ostream &out) const {
+      for (const auto value : {session.tls13, session.resumed, session.early_data,
+                               session.peer_cert_present, session.peer_verified}) {
+        if (value >= 0)
+          out << value;
+        out << ',';
+      }
+      if (server_first)
+        out << 1;
     }
-    if (greeting_accepted_ == sad1.size() && !invalid_report_)
-      out << 1;
+  };
+
+  Evidence evidence() const noexcept {
+    return {app_, interval_.evidence(),
+            session_.value_or(turtle_session_info{-1, -1, -1, -1, -1}),
+            greeting_accepted_ == sad1.size() && !invalid_report_};
   }
 };
 
-template <typename Writer>
-void publish(const fs::path &path, const Writer &write) {
-  const auto tmp = fs::path(path.string() + ".partial");
-  std::ofstream out(tmp);
-  write(out);
-  out.close();
-  require(bool(out), "write evidence");
-  fs::rename(tmp, path);
+struct SocketEvidence {
+  int tcp_nodelay = -1;
+  unsigned local_port = 0, remote_port = 0;
+};
+
+// Owns only detached data. The writer never uses the TLS handle, socket, or
+// Trial directly, and all serialization happens after measurement.
+struct FinalEvidenceBatch {
+  Trial::Evidence trial;
+  std::optional<TransportTrace::Evidence> transport;
+  Outcome outcome;
+  SocketEvidence socket;
+  uint64_t finished_offset;
+
+  void write_role(std::ostream &out) const {
+    out << "status,reason,pid,tcp_nodelay,local_port,remote_port,wall_ns,wall_status,start_ns,"
+           "end_ns,end_event,cycles,pmu_status,pmu_reason,pmu_enabled_ns,pmu_running_ns,"
+           "tls13,resumed,early_data,peer_cert_present,peer_verified,server_first,transport_status,cf_record_end\n";
+    out << outcome.status << ',' << outcome.reason << ',' << getpid() << ',';
+    if (socket.tcp_nodelay >= 0)
+      out << socket.tcp_nodelay;
+    out << ',';
+    if (socket.local_port)
+      out << socket.local_port;
+    out << ',';
+    if (socket.remote_port)
+      out << socket.remote_port;
+    out << ',';
+    trial.timing.write(out);
+    out << ',';
+    trial.write_session(out);
+    const auto transport_status = !transport ? "not_collected"
+        : transport->complete ? "complete" : "incomplete";
+    out << ',' << transport_status << ',';
+    if (finished_offset)
+      out << finished_offset;
+    out << '\n';
+  }
+
+  Publication publish(const EvidenceFiles &files) const {
+    const bool passed = outcome.passed();
+    if (!passed)
+      std::fprintf(stderr, "%s %s: %s (%s)\n", files.role, files.id.c_str(),
+                   outcome.status, outcome.reason);
+    const bool app_published =
+        files.publish(".app.csv", [&](std::ostream &out) { trial.app.write(out); });
+    const bool transport_published = !transport ||
+        files.publish(".transport.csv", [&](std::ostream &out) { transport->write(out); });
+    // Commit task evidence last. Even without an app log, keep an actual
+    // TLS error in the role row so the controller can verify the failure.
+    if ((passed && !app_published) ||
+        !files.publish(".csv", [&](std::ostream &out) { write_role(out); }))
+      return Publication::task_unavailable;
+    return transport_published ? Publication::complete : Publication::metrics_unavailable;
+  }
+};
+
+std::optional<EvidenceWriter::Slot> enqueue_final(
+    EvidenceWriter &writer, const EvidenceFiles &files, FinalEvidenceBatch &&batch,
+    TransportTrace::Storage &next_trace) {
+  try {
+    return writer.submit([files, batch = std::move(batch), &next_trace]() mutable {
+      const auto result = batch.publish(files);
+      if (batch.transport)
+        next_trace.swap(batch.transport->rows);
+      return result;
+    });
+  } catch (const std::exception &e) {
+    files.report("final batch", e);
+    return std::nullopt;
+  }
 }
+
+const char *terminal_reply(const Outcome &outcome, Publication maps, Publication final) {
+  if (!outcome.passed())
+    return "ERROR";
+  if (final == Publication::task_unavailable)
+    return "EVIDENCE_ERROR";
+  if (maps != Publication::complete || final != Publication::complete)
+    return "METRICS_ERROR";
+  return "DONE";
+}
+
+struct NativeAttempt {
+  SocketEvidence socket;
+  Outcome outcome;
+  std::optional<EvidenceWriter::Slot> maps_slot;
+  bool keep_running = true;
+};
 
 struct Role {
   sockaddr_in target;
@@ -456,13 +557,8 @@ struct Role {
   int nodelay;
   std::optional<Socket> listening;
 
-  bool attempt(const std::string &id) {
-    const auto path = (output / (id + "." + role)).string();
-    Trial trial(scenario, mutual, measured);
-    const bool collect_receipt = measured && server && scenario == '2';
-    auto trace = measured ? std::make_unique<TransportTrace>(
-                                collect_receipt ? &trial.receipt_interval() : nullptr)
-                          : nullptr;
+  NativeAttempt execute_tls(Trial &trial, TransportTrace *trace, bool collect_receipt,
+                            const EvidenceFiles &files, EvidenceWriter &writer) const {
     const turtle_tls_config cfg{server ? TURTLE_SERVER : TURTLE_CLIENT,
                                 mutual ? TURTLE_MUTUAL_AUTH : TURTLE_SERVER_AUTH,
                                 ca.c_str(), cert.empty() ? nullptr : cert.c_str(),
@@ -471,15 +567,12 @@ struct Role {
                                        : "localhost",
                                 &trial, Trial::report_session,
                                 server ? Trial::greeting_written : nullptr};
-    int effective = -1;
-    unsigned local = 0, remote = 0;
-    bool keep_running = true;
-    Outcome result;
+    NativeAttempt result;
     try {
       auto fd = connect_socket(target, listening ? listening->get() : -1);
-      effective = configure_tcp(fd.get(), nodelay);
-      local = socket_port(fd.get(), true);
-      remote = socket_port(fd.get(), false);
+      result.socket.tcp_nodelay = configure_tcp(fd.get(), nodelay);
+      result.socket.local_port = socket_port(fd.get(), true);
+      result.socket.remote_port = socket_port(fd.get(), false);
       errno = 0;
       std::unique_ptr<turtle_tls, decltype(&turtle_tls_free)> tls(
           turtle_tls_setup(&cfg, fd.get()), turtle_tls_free);
@@ -498,70 +591,56 @@ struct Role {
       const auto go = command();
       try {
         if (go == "GO")
-          trial.run(tls.get(), collect_receipt ? trace.get() : nullptr);
+          trial.run(tls.get(), collect_receipt ? trace : nullptr);
         else if (go == "ABORT" || go == "QUIT") {
-          keep_running = go != "QUIT";
-          result = {"aborted", "controller_abort"};
+          result.keep_running = go != "QUIT";
+          result.outcome = {"aborted", "controller_abort"};
         } else
           throw Outcome{"failed", "controller_command"};
       } catch (const Outcome &e) {
-        result = e;
+        result.outcome = e;
       }
       if (trace)
         trace->detached(turtle_tls_set_hooks(tls.get(), nullptr) == TURTLE_TLS_OK);
-      // Close the data path before publishing evidence, including on errors.
+      // Close the data path before publishing evidence. Snapshot maps while
+      // TLS is still alive; its cleanup can overlap the writer's maps job.
       shutdown(fd.get(), SHUT_RDWR);
-      try {
-        publish(path + ".maps", [&](std::ostream &out) {
-          std::ifstream in("/proc/self/maps");
-          require(turtle::submission::write_process_maps(in, out), "process maps");
-        });
-      } catch (const std::exception &e) {
-        std::fprintf(stderr, "%s %s: maps: %s\n", role, id.c_str(), e.what());
-      }
+      result.maps_slot = enqueue_live_maps(writer, files);
     } catch (const Outcome &e) {
-      result = e;
+      result.outcome = e;
     }
-    const bool passed = result.status == string_view("passed");
-    const uint64_t cf_record_end = passed && collect_receipt && trial.receipt_session_proved()
-                                       ? trace->finish_client_finished() : 0;
-    if (!passed)
-      std::fprintf(stderr, "%s %s: %s (%s)\n", role, id.c_str(), result.status,
-                   result.reason);
-    try {
-      publish(path + ".app.csv", [&](std::ostream &out) { trial.write_app(out); });
-      if (trace)
-        publish(path + ".transport.csv",
-                [&](std::ostream &out) { trace->write(out); });
-      // Publish the row last: its presence does not mask an incomplete artifact.
-      publish(path + ".csv", [&](std::ostream &out) {
-        out << "status,reason,pid,tcp_nodelay,local_port,remote_port,wall_ns,wall_status,start_ns,"
-               "end_ns,end_event,cycles,pmu_status,pmu_reason,pmu_enabled_ns,pmu_running_ns,"
-               "tls13,resumed,early_data,peer_cert_present,peer_verified,server_first,transport_status,cf_record_end\n";
-        out << result.status << ',' << result.reason << ',' << getpid() << ',';
-        if (effective >= 0)
-          out << effective;
-        out << ',';
-        if (local)
-          out << local;
-        out << ',';
-        if (remote)
-          out << remote;
-        out << ',';
-        trial.write_timing(out);
-        out << ',';
-        trial.write_session(out);
-        out << ',' << (trace ? trace->complete() ? "complete" : "incomplete"
-                             : "not_collected") << ',';
-        if (cf_record_end)
-          out << cf_record_end;
-        out << '\n';
-      });
-    } catch (const std::exception &e) {
-      std::fprintf(stderr, "%s %s: evidence: %s\n", role, id.c_str(), e.what());
-    }
-    response(passed ? "DONE" : "ERROR");
-    return keep_running;
+    return result;
+  }
+
+  bool attempt(const std::string &id, EvidenceWriter &writer,
+               TransportTrace::Storage &next_trace) const {
+    const EvidenceFiles files{(output / (id + "." + role)).string(), id, role};
+    Trial trial(scenario, mutual, measured);
+    const bool collect_receipt =
+        measured && turtle::submission::uses_finished_receipt(scenario, server);
+    auto trace = measured
+        ? std::make_unique<TransportTrace>(collect_receipt ? &trial.receipt_interval() : nullptr,
+                                           std::move(next_trace))
+        : nullptr;
+    const auto native = execute_tls(trial, trace.get(), collect_receipt, files, writer);
+    const uint64_t finished_offset =
+        native.outcome.passed() && collect_receipt && trial.receipt_session_proved()
+            ? trace->finish_client_finished() : 0;
+    const auto final_slot = enqueue_final(writer, files, {
+        trial.evidence(),
+        trace ? std::optional(std::move(*trace).take_evidence()) : std::nullopt,
+        native.outcome, native.socket, finished_offset}, next_trace);
+
+    // Drain once even when either enqueue failed. A queued job must not
+    // outlive this attempt. The next attempt may reuse the trace only after
+    // the writer returns the buffer and the drain synchronizes with it.
+    const auto report = writer.finish();
+    const auto maps = publication_status(files, ".maps", report, native.maps_slot,
+                                         Publication::metrics_unavailable);
+    const auto final = publication_status(files, "final batch", report, final_slot,
+                                          Publication::task_unavailable);
+    response(terminal_reply(native.outcome, maps, final));
+    return native.keep_running;
   }
 };
 
@@ -590,6 +669,8 @@ int run(int argc, char **argv) {
   require(fs::is_directory(runner.output), "invalid evidence directory");
   if constexpr (server)
     runner.listening.emplace(listener(runner.target));
+  TransportTrace::Storage next_trace;
+  EvidenceWriter writer; // Joins before destroying the returned-storage slot.
   response("READY");
   for (auto line = command(); line != "QUIT"; line = command()) {
     const auto id = string_view(line).substr(std::min<size_t>(4, line.size()));
@@ -597,7 +678,7 @@ int run(int argc, char **argv) {
                 id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") ==
                     string_view::npos,
             "invalid RUN command");
-    if (!runner.attempt(std::string(id)))
+    if (!runner.attempt(std::string(id), writer, next_trace))
       break;
   }
   return 0;

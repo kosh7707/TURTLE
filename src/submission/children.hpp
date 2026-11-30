@@ -148,6 +148,15 @@ public:
     }
   }
   using Pending = std::array<RoleProcess *,2>;
+  // Between preparation and this role's GO, even a queued prefix is out of
+  // phase. Never wait here for a reply that a prepared role must not send.
+  std::optional<std::string> queued_reply() {
+    auto reply = take_line();
+    if (!reply && !partial_.empty())
+      throw std::runtime_error("partial role response before the task was released");
+    return reply;
+  }
+
   // Consume one reply per role in any order. A partial line on one socket
   // must not hide a terminal error on the other.
   static std::pair<size_t,std::string> next_reply(Pending &pending, Clock::time_point until) {

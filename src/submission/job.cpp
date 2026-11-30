@@ -1,9 +1,11 @@
 #include "submission/case_rows.hpp"
 #include "submission/children.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <string_view>
 #include <sys/stat.h>
 
 namespace {
@@ -69,46 +71,142 @@ std::vector<fs::path> libraries(const fs::path &build) {
   return paths;
 }
 
+enum class Purpose { warmup, sample };
+
 struct Attempt {
   bool task_complete, pair_reusable;
+  bool warmup_succeeded() const { return task_complete && pair_reusable; }
 };
 
-struct Exchange {
-  std::array<string,2> terminal;
-  bool released = false;
-  bool failed() const { return terminal[0] == "ERROR" || terminal[1] == "ERROR"; }
-  bool synchronized() const { return released && !terminal[0].empty() && !terminal[1].empty(); }
+// Only the controller's control-socket boundary deals with wire spellings.
+enum class Reply { absent, invalid, armed, done, native_error, metrics_error, task_evidence_error };
 
-  void run(RoleProcess &client, RoleProcess &server, const string &id, Clock::time_point until) {
-    const RoleProcess::Pending roles{&client,&server};
-    server.send("RUN " + id, until); client.send("RUN " + id, until);
-    auto pending = roles;
-    for (size_t n=0; n<roles.size(); ++n) {
-      auto [side,word] = RoleProcess::next_reply(pending,until);
-      if (word == "ERROR" || word == "DONE") { terminal[side] = word; return; }
-      evidence(word == "ARMED", "invalid preparation reply");
+Reply parse_reply(std::string_view word) {
+  if (word == "ARMED") return Reply::armed;
+  if (word == "DONE") return Reply::done;
+  if (word == "ERROR") return Reply::native_error;
+  if (word == "METRICS_ERROR") return Reply::metrics_error;
+  if (word == "EVIDENCE_ERROR") return Reply::task_evidence_error;
+  return Reply::invalid;
+}
+
+class Exchange {
+  std::array<Reply, 2> terminal_{Reply::absent, Reply::absent};
+  bool released_ = false;
+
+  static bool publication_failed(Reply reply) {
+    return reply == Reply::task_evidence_error || reply == Reply::metrics_error;
+  }
+  bool received(Reply reply) const {
+    return terminal_[0] == reply || terminal_[1] == reply;
+  }
+
+  bool early_terminal(size_t side, Reply reply) {
+    if (reply != Reply::native_error && reply != Reply::done)
+      return false;
+    terminal_[side] = reply;
+    return true;
+  }
+
+  bool await_armed(RoleProcess::Pending pending, Clock::time_point until) {
+    const auto roles = pending;
+    std::array<bool, 2> armed{};
+    for (size_t n = 0; n < roles.size(); ++n) {
+      const auto [side, word] = RoleProcess::next_reply(pending, until);
+      const auto reply = parse_reply(word);
+      if (early_terminal(side, reply))
+        return false;
+      evidence(reply == Reply::armed && !armed[side], "invalid preparation reply");
+      armed[side] = true;
+      // Do not stop reading this role while its peer is still preparing.
+      pending[side] = roles[side];
     }
-    server.send("GO",until); client.send("GO",until);
-    released = true;
-    pending = roles;
-    for (size_t n=0; n<roles.size(); ++n) {
-      auto [side,word] = RoleProcess::next_reply(pending,until);
-      evidence(word == "DONE" || word == "ERROR", "invalid completion reply");
-      terminal[side] = word;
-      // The task has already failed. Only wait for the peer to become reusable;
-      // this cleanup grace cannot shorten a successful task or extend its budget.
-      if (word == "ERROR") until = std::min(until, shutdown_deadline());
+    return true;
+  }
+
+  bool ready_to_release(const RoleProcess::Pending &roles) {
+    std::exception_ptr unreadable;
+    for (size_t side = 0; side < roles.size(); ++side) {
+      if (!roles[side])
+        continue;
+      try {
+        const auto reply = roles[side]->queued_reply();
+        evidence(!reply || early_terminal(side, parse_reply(*reply)),
+                 "invalid role response before the task was released");
+      } catch (const std::runtime_error &) {
+        // A queued partial line must not hide the other role's native error.
+        if (!unreadable)
+          unreadable = std::current_exception();
+      }
     }
+    if (native_error() || received(Reply::done))
+      return false;
+    if (unreadable)
+      std::rethrow_exception(unreadable);
+    return true;
+  }
+
+  void await_terminal(RoleProcess::Pending pending, Clock::time_point until) {
+    for (size_t n = 0; n < pending.size(); ++n) {
+      const auto [side, word] = RoleProcess::next_reply(pending, until);
+      const auto reply = parse_reply(word);
+      evidence(reply == Reply::done || reply == Reply::native_error || publication_failed(reply),
+               "invalid completion reply");
+      terminal_[side] = reply;
+      // Only a native error starts cleanup grace; evidence failures do not.
+      if (reply == Reply::native_error) until = std::min(until, shutdown_deadline());
+    }
+  }
+
+public:
+  enum class Outcome { native_error, premature_done, missing_task_evidence, assess_evidence };
+
+  bool native_error() const { return received(Reply::native_error); }
+  bool released() const { return released_; }
+  bool synchronized() const { return released_ && !received(Reply::absent); }
+
+  string publication_issue() const {
+    const bool client = publication_failed(terminal_[0]), server = publication_failed(terminal_[1]);
+    if (!client && !server) return {};
+    return string("role evidence publication failed: ") +
+           (client && server ? "client and server" : client ? "client" : "server");
+  }
+
+  Outcome run(RoleProcess &client, RoleProcess &server, const string &id, Clock::time_point until) {
+    const RoleProcess::Pending roles{&client, &server};
+    server.send("RUN " + id, until);
+    client.send("RUN " + id, until);
+    const auto prep_outcome = [&] {
+      return native_error() ? Outcome::native_error : Outcome::premature_done;
+    };
+    if (!await_armed(roles, until) || !ready_to_release(roles))
+      return prep_outcome();
+
+    server.send("GO", until);
+    // The server may now legitimately finish before we send GO to the client.
+    // Only inspect the still-unreleased socket; this detects queued bytes, not
+    // the send time of a reply racing the release itself.
+    if (!ready_to_release({&client, nullptr}))
+      return prep_outcome();
+    client.send("GO", until);
+    released_ = true;
+    await_terminal(roles, until);
+    if (native_error()) return Outcome::native_error;
+    if (received(Reply::task_evidence_error)) return Outcome::missing_task_evidence;
+    return Outcome::assess_evidence;
   }
   Result failure_result(const fs::path &dir, const string &id) const {
     bool confirmed = false;
     const auto record = [&](size_t i, const char *side) -> Record {
-      if (terminal[i].empty()) return {{"status","not_reported"},{"reason",""}};
+      const auto reply = terminal_[i];
+      if (reply == Reply::absent) return {{"status","not_reported"},{"reason",""}};
+      if (publication_failed(reply))
+        return {{"status","unverified"},{"reason","evidence publication failed"}};
       try {
         auto r = read_role(dir / (id + "." + side + ".csv"));
-        evidence((r.at("status") == "passed") == (terminal[i] == "DONE"), "role result contradicts control reply");
+        evidence((r.at("status") == "passed") == (reply == Reply::done), "role result contradicts control reply");
         (void)r.at("reason");
-        if (terminal[i] == "ERROR") confirmed = true;
+        if (reply == Reply::native_error) confirmed = true;
         return r;
       } catch (const std::exception &e) { return {{"status","unverified"},{"reason",e.what()}}; }
     };
@@ -118,6 +216,10 @@ struct Exchange {
     return result;
   }
 };
+
+bool network_verified(const Network &link) {
+  return link.sample_counter_status() == "available" && link.probes_valid();
+}
 
 struct Run {
   fs::path build, root, credentials;
@@ -141,7 +243,7 @@ struct Run {
             name == c.role ? "measured" : "peer",c.scenario,c.auth,credentials.string()};
   }
   Attempt attempt(const Case &c, const fs::path &path, CaseRows &rows, RoleProcess &client,
-                  RoleProcess &server, bool warm, unsigned i) const {
+                  RoleProcess &server, Purpose purpose, unsigned i) const {
     check_stop();
     const auto id = connection_id();
     const auto client_pid = client.pid(), server_pid = server.pid();
@@ -149,37 +251,72 @@ struct Run {
     Result row;
     try {
       // One deadline, not a fresh allowance per role, socket operation or phase.
-      exchange.run(client,server,id,Clock::now() + timeout);
-      if (!exchange.failed()) {
-        if (exchange.synchronized()) row = assess(c,root/path,id,build,libs,client_pid,server_pid);
-        else { row.task_success = "0"; row.reason = "roles reported success before the task was released"; }
+      switch (exchange.run(client, server, id, Clock::now() + timeout)) {
+      case Exchange::Outcome::native_error:
+        break; // Read any failure evidence after reaping an unsynchronized pair.
+      case Exchange::Outcome::premature_done:
+        row.task_success = "0";
+        row.reason = "roles reported success before the task was released";
+        break;
+      case Exchange::Outcome::missing_task_evidence:
+        row.reason = exchange.publication_issue();
+        break;
+      case Exchange::Outcome::assess_evidence:
+        row = assess(c, root / path, id, build, libs, client_pid, server_pid,
+                     exchange.publication_issue());
+        break;
       }
     } catch (const RoleDeadlineExpired &) {
-      if (exchange.failed()) row.reason = "peer did not finish before cleanup cutoff";
+      if (exchange.native_error()) row.reason = "peer did not finish before cleanup cutoff";
       else {
         row.state = "timeout"; row.task_success = "0";
-        row.reason = exchange.released ? "attempt_deadline_exceeded:completion" : "attempt_deadline_exceeded:preparation";
+        row.reason = exchange.released() ? "attempt_deadline_exceeded:completion" : "attempt_deadline_exceeded:preparation";
       }
     } catch (const std::exception &e) {
       row.state = "failed"; row.reason = e.what();
     }
-    if (!exchange.synchronized()) {
+    const bool reusable = exchange.synchronized();
+    if (!reusable) {
       // A timed-out or partially prepared pair may have a late connection in
       // its listener. Reap it before closing the counter window; never retry it.
       client.terminate(); server.terminate();
     }
-    if (exchange.failed()) {
+    if (exchange.native_error()) {
       auto native = exchange.failure_result(root/path,id);
       if (!row.reason.empty()) native.reason += "; peer_cleanup:" + row.reason;
       row = std::move(native);
     }
-    rows.append({c.auth,c.scenario,c.role,warm ? "warmup" : "sample",std::to_string(i),id,row.state,
+    rows.append({c.auth,c.scenario,c.role,purpose == Purpose::warmup ? "warmup" : "sample",std::to_string(i),id,row.state,
                  row.task_success,row.wall,row.wall_status,row.cycles,row.pmu_status,row.pmu_reason,row.reason,
                  row.start,row.end,row.end_event,std::to_string(client_pid),std::to_string(server_pid),
                  path.string(),(path/"client.stderr").string(),(path/"server.stderr").string(),""});
     check_stop();
-    return {row.task_success == "1", exchange.synchronized()};
+    return {row.task_success == "1", reusable};
   }
+
+  void run_sample_window(Network &link, const Case &c, const fs::path &path, CaseRows &rows,
+                         RoleProcess &client, RoleProcess &server, Attempt &last, bool &network_ok) const {
+    link.begin_samples();
+    if (link.sample_counter_status() != "incomplete") {
+      network_ok = network_verified(link);
+      return;
+    }
+    const auto finish_window = [&] {
+      link.finish_samples();
+      network_ok = network_verified(link);
+    };
+    try {
+      // A task may fail without desynchronizing the roles. Only warmups
+      // require task success as well as a reusable pair to continue.
+      for (unsigned i = 1; i <= repetitions && last.pair_reusable; ++i)
+        last = attempt(c, path, rows, client, server, Purpose::sample, i);
+    } catch (...) {
+      if (!interrupted) finish_window();
+      throw;
+    }
+    finish_window();
+  }
+
   bool run_case(const Case &c) {
     const auto path = fs::path("runs") / c.name(), dir = root / path;
     fs::create_directories(dir);
@@ -193,24 +330,10 @@ struct Run {
       RoleProcess client(link,false,args(false,c,dir),dir / "client.stderr");
       client.expect("READY",startup_deadline());
       Attempt last{true,true};
-      for (unsigned i=1; i<=warmups && last.task_complete && last.pair_reusable; ++i)
-        last = attempt(c,path,rows,client,server,true,i);
-      if (last.task_complete && last.pair_reusable) {
-        link.begin_samples();
-        if (link.sample_counter_status() == "incomplete") {
-          try {
-            for (unsigned i=1; i<=repetitions && last.pair_reusable; ++i)
-              last = attempt(c,path,rows,client,server,false,i);
-          } catch (...) {
-            if (!interrupted) {
-              link.finish_samples();
-              network_ok = link.sample_counter_status() == "available" && link.probes_valid();
-            }
-            throw;
-          }
-          link.finish_samples();
-        }
-        network_ok = link.sample_counter_status() == "available" && link.probes_valid();
+      for (unsigned i = 1; i <= warmups && last.warmup_succeeded(); ++i)
+        last = attempt(c, path, rows, client, server, Purpose::warmup, i);
+      if (last.warmup_succeeded()) {
+        run_sample_window(link, c, path, rows, client, server, last, network_ok);
         if (!network_ok) summary.issue("insufficient_evidence","network observation incomplete; see network.csv and network.log");
       }
       if (last.pair_reusable) { client.finish(); server.finish(); }
