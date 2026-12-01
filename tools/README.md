@@ -28,16 +28,42 @@ work=$(mktemp -d)
 |---|---|---|
 | [`build-implementation.sh`](build-implementation.sh) | Calls the recipe from `implementations/` with private work and install directories, then links and seals both roles. | Invoke it through `./bench.sh --build-only --out "$work/build"` as above. If the native build fails, read `"$work/build/build/native.log"`. |
 | [`link-roles.cmake`](link-roles.cmake) | Checks the staged pkg-config modules and links the submitted bridge into both roles. | The build helper calls it with prepared inputs. After a successful build, inspect the selected module and link diagnostics with `cat "$work/build/build/link-evidence.txt"`. |
-| [`reuse-build.sh`](reuse-build.sh) | Records the linked build's receipt and checks it before reuse. | To check an idle build without running it, use `sh tools/reuse-build.sh verify "$work/build/build"`. For a benchmark, use `./bench.sh --run-from "$work/build"`; it also handles locking and verification. |
+| [`reuse-build.sh`](reuse-build.sh) | Records the linked build's receipt and checks it before reuse. | To check an idle build without running it, use `sh tools/reuse-build.sh verify "$work/build/build"`. For a benchmark, use `./bench.sh --run-from "$work/build" --credentials DIR`; it also handles locking and verification. |
 
-`--run-from` takes the outer job directory and uses its sealed TLS profile, not the current recipe or bridge. The standalone receipt check takes the job's `build/` subdirectory. If a receipt is incompatible, link a fresh job instead of editing the receipt. Set or change a [TLS profile](../docs/submission.md#tls-profile) only at build time. Use the [build guide](../docs/submission.md#build-recipe) for native arguments and link recovery.
+`--run-from` takes the outer job directory and uses its sealed TLS profile, not the current recipe or bridge. Credentials are run inputs, so supplying a different compatible set does not require rebuilding. The standalone receipt check takes the job's `build/` subdirectory. If a receipt is incompatible, link a fresh job instead of editing the receipt. Set or change a [TLS profile](../docs/submission.md#tls-profile) only at build time. Use the [build guide](../docs/submission.md#build-recipe) for native arguments and link recovery.
 
 ## Generate test credentials
 
-[`generate-test-certs.sh`](generate-test-certs.sh) creates a two-day test CA and server and client credentials using OpenSSL, for the default ECDSA P-256 signature scheme. The destination must not exist. TURTLE generates credentials automatically unless you supply them with `--credentials`. Do not share the generated private keys.
+[`prepare-credentials.sh`](prepare-credentials.sh) can generate a disposable two-day CA and both peer credentials for `ecdsa_secp256r1_sha256` (ECDSA P-256 with SHA-256). The destination must not exist. Generation requires the OpenSSL command line and keeps the test CA key and leaf keys in the private credential directory, not in the build job or benchmark results.
 
 ```sh
-./tools/generate-test-certs.sh "$work/credentials"
+./tools/prepare-credentials.sh --out "$work/credentials" --generate
 ./bench.sh --run-from "$work/build" --out "$work/s0" --scenario S0 \
   --auth mtls --credentials "$work/credentials" --warmups 1 --repetitions 1
 ```
+
+To generate and run in one command, use `./bench.sh --run-from "$work/build" --generate-credentials "$work/fresh-creds" --scenario S0`. For comparisons, generate once and reuse the **same** set with `--credentials` instead of generating a new set for each run. [`generate-test-certs.sh`](generate-test-certs.sh) also supports full generation as `./tools/generate-test-certs.sh NEW_DIR`.
+
+## Prepare credentials from separate files
+
+Provide `--ca FILE` and choose how to supply each peer's credentials. Every run needs the server pair, even when `--role client` measures only the client.
+
+| Peer | Use an existing pair | Issue a P-256 test certificate |
+|---|---|---|
+| Server (required) | `--server-cert FILE --server-key FILE` | `--generate-server` |
+| Client (required for `--auth mtls` or `both`) | `--client-cert FILE --client-key FILE` | `--generate-client` |
+
+When issuing either peer's certificate, also pass `--ca-key FILE` for the matching, unencrypted test CA key. The helper does not copy or link this signing key into the new directory. It does not issue a missing certificate unless explicitly requested, nor substitute a different CA. Using only existing files does not require the OpenSSL command line. The helper links to their resolved paths; keep those files available and unchanged. The TLS implementation still checks peer certificates during the benchmark.
+
+For example, keep the existing server pair and issue only a new client certificate under the same test CA:
+
+```sh
+./tools/prepare-credentials.sh --out "$work/mixed-creds" \
+  --ca "$work/credentials/ca.crt" --ca-key "$work/credentials/ca.key" \
+  --server-cert "$work/credentials/server.crt" --server-key "$work/credentials/server.key" \
+  --generate-client
+./bench.sh --run-from "$work/build" --out "$work/mixed-s0" --scenario S0 \
+  --auth mtls --credentials "$work/mixed-creds" --warmups 1 --repetitions 1
+```
+
+To keep the client pair and issue only the server certificate, use `--client-cert` and `--client-key` with `--generate-server` instead. For server authentication with an existing server pair only, omit the client options and `--ca-key`; run with `--auth server`. Keep all private keys out of published artifacts. See the [credential file requirements](../docs/submission.md#credentials).

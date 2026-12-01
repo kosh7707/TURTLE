@@ -27,16 +27,18 @@ default_output_dir() {
     external_path "$data/turtle/runs"
 }
 usage() {
-    printf '%s\n' "Usage: $0 [--scenario S0|S1|S2|S3|S4|all] [--role client|server|both] [--auth server|mtls|both]" \
+    printf '%s\n' "Usage: $0 CREDENTIALS [--scenario S0|S1|S2|S3|S4|all] [--role client|server|both] [--auth server|mtls|both]" \
         '       [--rtt-ms N] [--loss-pct N] [--warmups N] [--repetitions N] [--tcp-nodelay on|off]' \
         '       [--timeout-ms N] [--max-consecutive-timeouts N]' \
-        '       [--out NEW_DIRECTORY] [--credentials DIR] [build options] [-- NATIVE_ARGS...]' \
+        '       [--out NEW_DIRECTORY] [build options] [-- NATIVE_ARGS...]' \
         "       $0 --build-only [--out NEW_DIRECTORY | --resume PREVIOUS_OUTPUT] [build options] [-- NATIVE_ARGS...]" \
-        "       $0 --run-from BUILD_JOB [--out NEW_RUN] [run options]" \
+        "       $0 --run-from BUILD_JOB CREDENTIALS [--out NEW_RUN] [run options]" \
+        '       CREDENTIALS: --credentials DIR or --generate-credentials NEW_DIR (disposable P-256 test set).' \
         '       Build options: [--group NAME|ID] [--signature NAME|ID] [--cipher-suite NAME|ID] [--use MODULE]' \
         '       --build-only links both role binaries without running any connections.' \
         '       --resume reuses the staged TLS settings; pass the same native arguments.' \
         '       --run-from runs a linked build with its sealed TLS settings; no build options.' \
+        '       --credentials DIR supplies ca.crt, server.crt and server.key; mtls/both also need client.crt and client.key.' \
         '       TLS defaults: X25519MLKEM768 and ecdsa_secp256r1_sha256; cipher suite not pinned.' \
         '       --rtt-ms adds half of N ms per direction; --loss-pct drops packets with probability N% in each direction.' \
         '       --repetitions targets N verified latency samples; timeouts are recorded, not counted toward N.' \
@@ -49,7 +51,7 @@ usage() {
 }
 case ${1-} in -h|--help) usage; exit 0;; esac
 role=client scenario=S3 auth=server warmups=5 repetitions=2 rtt=0 loss=0
-out= credentials= resume= build_only= run_options= nodelay=on
+out= credentials= credential_option= resume= build_only= run_options= nodelay=on
 run_from= use_option= timeout_ms= max_timeouts= group= signature= suite=
 unset TURTLE_GROUP_ID TURTLE_SIGNATURE_ID TURTLE_CIPHER_SUITE_ID
 bounded_count() {
@@ -110,7 +112,7 @@ while [ "$#" != 0 ]; do
     case $1 in
       --) shift; break;;
       --build-only) build_only=yes; shift; continue;;
-      --role|--scenario|--auth|--warmups|--repetitions|--credentials|--tcp-nodelay|--rtt-ms|--loss-pct|--timeout-ms|--max-consecutive-timeouts) run_options=yes;;
+      --role|--scenario|--auth|--warmups|--repetitions|--credentials|--generate-credentials|--tcp-nodelay|--rtt-ms|--loss-pct|--timeout-ms|--max-consecutive-timeouts) run_options=yes;;
     esac
     [ "$#" -ge 2 ] || { usage >&2; exit 2; }
     case $1 in
@@ -126,13 +128,15 @@ while [ "$#" != 0 ]; do
       --signature) signature=$(tls_id "$1" "$2");;
       --cipher-suite) suite=$(tls_id "$1" "$2");;
       --use) use_option=yes; TURTLE_USE_MODULE=$2; export TURTLE_USE_MODULE;;
-      --credentials) [ -n "$2" ] || { usage >&2; exit 2; }; credentials=$2;;
+      --credentials|--generate-credentials)
+        [ -z "$credentials" ] && [ -n "$2" ] ||
+            { echo 'Specify exactly one of --credentials DIR or --generate-credentials NEW_DIR.' >&2; exit 2; }
+        credentials=$2; credential_option=$1;;
       *) printf 'Unknown benchmark argument: %s\n' "$1" >&2; usage >&2; exit 2;;
     esac
     shift 2
 done
 [ -z "$build_only" ] || [ -z "$run_options" ] || { echo '--build-only does not accept run options' >&2; exit 2; }
-if [ -n "$credentials" ]; then credentials=$(realpath -e -- "$credentials"); fi
 case $role in client|server|both) ;; *) usage >&2; exit 2;; esac
 case $scenario in S[0-4]|all) ;; *) usage >&2; exit 2;; esac
 case $auth in server|mtls|both) ;; *) usage >&2; exit 2;; esac
@@ -155,6 +159,21 @@ decimal_limit() {
 decimal_limit "$rtt" 10000 || { echo '--rtt-ms expects 0 to 10000 ms, with up to six decimal places' >&2; exit 2; }
 decimal_limit "$loss" 100 || { echo '--loss-pct expects 0 to 100 percent, with up to six decimal places' >&2; exit 2; }
 
+dispatch=run
+if [ -z "$build_only" ]; then
+    case $credential_option in
+        --credentials) credentials=$(sh "$root/tools/reuse-build.sh" credential-dir "$auth" "$credentials");;
+        --generate-credentials)
+            [ "${signature:-1027}" = 1027 ] || { echo 'Test credentials require the ECDSA P-256 signature.' >&2; exit 2; }
+            dispatch=run-generate;;
+        *) echo 'Benchmark runs require --credentials DIR or --generate-credentials NEW_DIR.' >&2; exit 2;;
+    esac
+fi
+check_generation_path() {
+    [ "$dispatch" = run-generate ] || return 0
+    credentials=$("$root/tools/prepare-credentials.sh" --check-out "$credentials" "$root" "$slot" "$@")
+}
+
 run_locked() {
     build=$1
     area=$2
@@ -167,7 +186,7 @@ run_locked() {
     if [ -n "$timeout_ms$max_timeouts" ]; then set -- "$@" "${timeout_ms:-65000}"; fi
     if [ -n "$max_timeouts" ]; then set -- "$@" "$max_timeouts"; fi
     exec env --default-signal=INT,TERM sh "$root/tools/reuse-build.sh" \
-        run "$build" "$area" "$destination" "$@"
+        "$dispatch" "$build" "$area" "$destination" "$@"
 }
 lock_build() {
     [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/lock" ] && [ ! -L "$1/lock" ] &&
@@ -206,6 +225,7 @@ if [ -n "$run_from" ]; then
     else
         area=default
     fi
+    check_generation_path "$old" "$new"
     run_locked "$old/build" "$area" "$new"
 fi
 # A fresh build needs a customized recipe and bridge; reusing a build does not.
@@ -217,6 +237,7 @@ base=
 if [ -z "$resume" ] && [ -z "$out" ]; then
     base=${TURTLE_OUTPUT_DIR:-$(default_output_dir)}
 fi
+check_generation_path "$fw" "${resume:-${out:-$base}}"
 for writable in "$fw" "${resume:-${out:-$base}}"; do
     case "$(realpath -m -- "$writable")/" in "$slot/"*) echo 'Build and output directories must be outside implementations/' >&2; exit 2;; esac
 done

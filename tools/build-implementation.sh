@@ -11,8 +11,7 @@ submission=$root/implementations
 [ -f "$submission/build.sh" ] && [ -x "$submission/build.sh" ] &&
     [ -f "$submission/implementation.cpp" ] ||
     fail 2 'Missing executable implementations/build.sh or implementations/implementation.cpp'
-for input in submission-client.o submission-server.o \
-             turtle-submission-job turtle-issue-test-leaves.sh; do
+for input in submission-client.o submission-server.o turtle-submission-job; do
     [ -f "$framework/$input" ] || fail 2 "Missing framework build input: $framework/$input"
 done
 actual_submission=$(realpath -e -- "$submission")
@@ -105,9 +104,7 @@ if [ -e "$job/reuse.sha256" ] || [ -L "$job/reuse.sha256" ]; then
 fi
 scan=$(mktemp -d -- "$job/link.XXXXXXXX")
 mkdir -- "$scan/runtime"
-for input in turtle-submission-job turtle-issue-test-leaves.sh; do
-    cp -pL -- "$framework/$input" "$scan/runtime/"
-done
+cp -pL -- "$framework/turtle-submission-job" "$scan/runtime/"
 # Unsealed previous selection attempts can safely receive a fresh snapshot.
 if [ -e "$job/runtime" ] || [ -L "$job/runtime" ]; then
     mv -T -- "$job/runtime" "$scan/previous-runtime"

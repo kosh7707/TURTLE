@@ -9,40 +9,6 @@ namespace {
 using namespace turtle::submission;
 using std::string;
 
-void issue_credentials(const fs::path &build, const fs::path &dir) {
-  const pid_t parent = getpid();
-  pid_t pid = fork();
-  syscheck(pid >= 0, "start certificate issuer");
-  if (!pid) {
-    try {
-      own_parent(parent);
-      syscheck(setpgid(0,0) == 0, "isolate certificate issuer");
-      syscheck(close_range(3, ~0U, 0) == 0, "close inherited descriptors");
-      signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL);
-      exec_args({(build / "runtime/turtle-issue-test-leaves.sh").string(),dir.string()});
-    } catch (const std::exception &e) { std::fprintf(stderr, "%s\n", e.what()); }
-    _exit(126);
-  }
-  // The child also calls setpgid before exec, so both sides of the fork race
-  // agree on ownership. A stop never targets our caller's process group.
-  setpgid(pid,pid);
-  int status = 0;
-  auto until = startup_deadline();
-  for (;;) {
-    auto child = waitpid(pid, &status, WNOHANG);
-    if (child == pid) break;
-    if (child < 0 && errno != EINTR) syscheck(false, "wait for certificate issuer");
-    if (interrupted || Clock::now() >= until) {
-      kill(-pid, SIGKILL); kill(pid, SIGKILL);
-      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-      check_stop();
-      throw std::runtime_error("certificate issuer timed out");
-    }
-    usleep(10000);
-  }
-  check_stop();
-  evidence(WIFEXITED(status) && WEXITSTATUS(status) == 0, "test certificate generation failed");
-}
 Fields select(const string &arg, const string &all, const Fields &options) {
   if (arg == all) return options;
   evidence(std::find(options.begin(),options.end(),arg) != options.end(), "invalid selector: " + arg);
@@ -76,9 +42,9 @@ int run(int argc, char **argv) {
   evidence(warm >= 1 && samples >= 1 && warm <= 100000 && samples <= 100000 &&
            std::isfinite(rtt) && rtt >= 0 && rtt <= 10000 && std::isfinite(loss) && loss >= 0 && loss <= 100,
            "invalid run conditions");
-  fs::path credentials = argv[8];
-  if (credentials.empty()) { credentials = root / "credentials"; issue_credentials(build,credentials); }
-  credentials = fs::canonical(credentials);
+  evidence(*argv[8] != '\0', "benchmark runs require --credentials DIR");
+  const auto credentials = fs::canonical(argv[8]);
+  evidence(credentials.native().find_first_of("\r\n") == string::npos, "line break in credentials directory");
   for (auto name : {"ca.crt","server.crt","server.key"})
     evidence(fs::is_regular_file(credentials/name),string("missing credential: ") + name);
   if (auths.size() > 1 || auths.front() == "mtls")

@@ -4,25 +4,56 @@
 set -eu
 export LC_ALL=C
 umask 077
+credential_dir() (
+    [ -n "$2" ] && CDPATH= cd -P -- "$2/." 2>/dev/null ||
+        { printf 'Not a credentials directory: %s\n' "$2" >&2; exit 2; }
+    # Check before printing: command substitution strips trailing newlines.
+    case $PWD in *[[:cntrl:]]*) echo 'Control character in credentials directory.' >&2; exit 2;; esac
+    case $1 in
+        server) set -- ca.crt server.crt server.key;;
+        both|mtls) set -- ca.crt server.crt server.key client.crt client.key;;
+        *) exit 2;;
+    esac
+    for file do
+        [ -f "$file" ] && [ -r "$file" ] ||
+            { printf 'Missing or unreadable credential: %s/%s\n' "$PWD" "$file" >&2; exit 2; }
+    done
+    printf '%s\n' "$PWD"
+)
+if [ "${1-}" = credential-dir ]; then
+    [ "$#" = 3 ] || exit 2
+    credential_dir "$2" "$3"
+    exit
+fi
 [ "$#" -ge 2 ] || exit 2
 mode=$1
 build=$(realpath -e -- "$2") || exit 2
 shift 2
+generate=
 case $mode in
     seal|verify) [ "$#" = 0 ] || exit 2;;
-    run) [ "$#" -ge 10 ] && [ "$#" -le 12 ] || exit 2;;
+    run|run-generate)
+        [ "$#" -ge 10 ] && [ "$#" -le 12 ] || exit 2
+        [ -n "$8" ] || { echo 'Benchmark runs require a credentials directory.' >&2; exit 2; }
+        if [ "$mode" = run-generate ]; then generate=yes; mode=run; fi;;
     *) exit 2;;
 esac
 bad() { echo "Incomplete, changed, or relocated submission build: $build (use a freshly linked build job)" >&2; exit 2; }
 case "$build" in *'
 '*) bad;; esac
 receipt=$build/reuse.sha256
-version=turtle-submission-reuse-v6
+version=turtle-submission-reuse-v7
+bins='bin/client bin/server runtime/turtle-submission-job'
+old_issuer=runtime/turtle-issue-test-leaves.sh
 if [ "$mode" != seal ]; then
     [ -f "$receipt" ] && [ ! -L "$receipt" ] &&
         IFS= read -r recorded_version < "$receipt" || bad
     case $recorded_version in
         "$version") ;;
+        turtle-submission-reuse-v6)
+            # Verify the original receipt in full, including its unused issuer.
+            version=$recorded_version
+            bins="$bins $old_issuer";;
         turtle-submission-reuse-v2|turtle-submission-reuse-v3)
             echo "Build receipt predates TLS profile sealing: $build (run --build-only in a fresh job)" >&2
             exit 2;;
@@ -35,10 +66,13 @@ if [ "$mode" != seal ]; then
         *) bad;;
     esac
 fi
+if [ "$version" != turtle-submission-reuse-v6 ]; then
+    [ ! -e "$build/$old_issuer" ] && [ ! -L "$build/$old_issuer" ] || bad
+fi
 for dir in runtime bin prefix; do
     [ -d "$build/$dir" ] && [ ! -L "$build/$dir" ] || bad
 done
-state= writer= reader= pending= stopped=0 waiting=no
+state= writer= reader= pending= signing= stopped=0 waiting=no
 owned_child() {
     while read -r field value rest; do
         if [ "$field" = PPid: ]; then
@@ -61,6 +95,7 @@ cleanup() {
         [ -z "$pid" ] || { wait "$pid" 2>/dev/null || :; }
     done
     [ -z "$pending" ] || rm -f -- "$pending"
+    [ -z "$signing" ] || rm -rf -- "$signing"
     [ -z "$state" ] || rm -rf -- "$state"
 }
 on_stop() {
@@ -100,7 +135,6 @@ wait_worker "$reader" || bad
 wait_worker "$writer" || result=$?
 [ "$result" = 0 ] || bad
 
-bins='bin/client bin/server runtime/turtle-submission-job runtime/turtle-issue-test-leaves.sh'
 files='module.txt client.map server.map implementation.d link-evidence.txt
        native.log native.exit native.ok native-arguments native-environment.sha256
        submission.sha256 prefix.sha256 expected-libs.txt expected-libs.sha256 tls-profile'
@@ -133,7 +167,7 @@ wait_worker "$reader" || bad
     printf '%s\n' 'timeout-policy=attempt-deadline-v1'
     printf '%s\n' 'sample-policy=verified-latency-quota-v4'
     cat -- "$state/prefix.sha256" "$state/files.sha256"
-} > "$state/computed"
+} > "$state/build-receipt.sha256"
 check_stop
 case $mode in
     seal)
@@ -141,13 +175,13 @@ case $mode in
         [ ! -e "$build/reuse.sha256" ] && [ ! -L "$build/reuse.sha256" ] || bad
         [ ! -e "$build/reuse.sha256.pending" ] && [ ! -L "$build/reuse.sha256.pending" ] || bad
         pending=$build/reuse.sha256.pending
-        cp -- "$state/computed" "$pending"
+        cp -- "$state/build-receipt.sha256" "$pending"
         check_stop
         mv -T -- "$pending" "$build/reuse.sha256"
         pending=
         ;;
     verify|run)
-        [ -f "$receipt" ] && [ ! -L "$receipt" ] && cmp -s -- "$state/computed" "$receipt" || bad
+        [ -f "$receipt" ] && [ ! -L "$receipt" ] && cmp -s -- "$state/build-receipt.sha256" "$receipt" || bad
         ;;
 esac
 check_stop
@@ -158,9 +192,45 @@ if [ "$mode" = run ]; then
             { printf 'Benchmark requires %s to configure and check the veth link.\n' "$utility" >&2; exit 2; }
     done
     unshare=$(PATH=$tool_path command -v unshare)
-    # Exec the selected runtime only after the receipt has been checked;
-    # this is also the first operation allowed to allocate a reused run.
     area=$1; destination=$2; shift 2
+    if [ -n "$generate" ]; then
+        [ "$(sed -n '2p' "$build/tls-profile")" = 1027 ] ||
+            { echo 'Test credentials require a build with the ECDSA P-256 signature (1027).' >&2; exit 2; }
+        helpers=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
+        target=$("$helpers/prepare-credentials.sh" --check-out "$6" "$helpers/.." "${build%/*}" "$destination")
+        [ "$target" = "$6" ] || { echo 'Expected an absolute canonical credentials destination.' >&2; exit 2; }
+        # A stop directed only at the launcher must also reap the signer.
+        # Keep even its unpublished keys inside a directory owned by cleanup.
+        parent=${target%/*}
+        mkdir -p -- "${parent:-/}"
+        signing=$(mktemp -d -- "$parent/.turtle-signing.XXXXXXXX")
+        check_stop
+        setsid "$helpers/prepare-credentials.sh" --out "$signing/set" --generate >/dev/null &
+        reader=$!
+        wait_worker "$reader"
+        mv -T -n -- "$signing/set" "$target"
+        [ ! -e "$signing/set" ] || { echo "Credentials destination already exists: $target" >&2; exit 2; }
+        rmdir -- "$signing"
+        signing=
+        check_stop
+        printf 'Generated test credentials: %s (reuse with --credentials)\n' "$target"
+    fi
+    actual=$(credential_dir "$3" "$6") || exit 2
+    [ "$actual" = "$6" ] || { echo 'Expected an absolute canonical credentials directory.' >&2; exit 2; }
+    # Public input provenance, not proof of negotiated peer identity.
+    if ! (
+        CDPATH= cd -P -- "$actual/." || exit 2
+        case $3 in
+            server)    set -- ca.crt server.crt;;
+            both|mtls) set -- ca.crt server.crt client.crt;;
+            *) exit 2;;
+        esac
+        sha256sum -- "$@"
+    ) > "$state/credentials-public.sha256"; then
+        echo 'Could not record external public credentials' >&2
+        exit 2
+    fi
+    check_stop
     case $area in
         existing) ;;
         new)
@@ -178,34 +248,14 @@ if [ "$mode" = run ]; then
             destination=$(mktemp -d -- "$destination/submission-XXXXXXXX");;
         *) exit 2;;
     esac
-    if [ -n "$6" ]; then
-        # Capture public input files before launch, not negotiated peer identity or live verification.
-        pending=$(mktemp -- "$destination/.credentials-public.XXXXXXXX")
-        if ! (
-            cd -- "$6" || exit 2
-            auth=$3
-            set -- ca.crt server.crt
-            case $auth in
-                both|mtls) set -- "$@" client.crt;;
-            esac
-            for file do
-                [ -f "$file" ] || { printf 'Missing regular public credential: %s/%s\n' "$PWD" "$file" >&2; exit 2; }
-            done
-            sha256sum -- "$@"
-        ) > "$pending"; then
-            echo 'Could not record external public credentials' >&2
-            exit 2
-        fi
+    for file in credentials-public.sha256 build-receipt.sha256; do
+        pending=$(mktemp -- "$destination/.$file.XXXXXXXX")
+        cp -- "$state/$file" "$pending"
         check_stop
-        mv -T -- "$pending" "$destination/credentials-public.sha256"
+        mv -T -- "$pending" "$destination/$file"
         pending=
-    fi
-    digest=$(sha256sum < "$state/computed")
-    pending=$(mktemp -- "$destination/.build-receipt.XXXXXXXX")
-    cp -- "$state/computed" "$pending"
-    check_stop
-    mv -T -- "$pending" "$destination/build-receipt.sha256"
-    pending=
+    done
+    digest=$(sha256sum < "$state/build-receipt.sha256")
     rm -rf -- "$state"
     state=
     # No worker or scratch remains; from here a stop must exit immediately

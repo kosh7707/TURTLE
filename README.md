@@ -9,7 +9,7 @@ Benchmark a TLS 1.3 implementation on Linux. Supply its source and a small bridg
 | Building TURTLE and linking the submitted library | C++20 compiler, CMake 3.20+, Make or Ninja, pkg-config, GNU binutils and coreutils, GNU tar, util-linux |
 | Building OpenSSL in this example | C compiler, Perl, Make; curl and gzip if downloading the source |
 | Running the benchmark | Linux network namespaces, veth and netem; `unshare`, `ip`, `tc`, and `ping` (iputils, BusyBox, or GNU Inetutils). An ordinary user needs permission to create user namespaces. Netem must be available on the host even at zero added delay and loss. There is no loopback fallback. |
-| Issuing temporary test certificates | OpenSSL 3.0+ command line, or supply certificates with `--credentials DIR` |
+| Optionally creating disposable test credentials | OpenSSL 3.0+ command line; not needed when you supply existing credentials |
 
 From the repository root, prepare the pinned OpenSSL source. If you already have this source in `implementations/openssl/`, skip the download and extraction.
 
@@ -22,12 +22,15 @@ curl -fL -o "$download/openssl.tar.gz" https://codeload.github.com/openssl/opens
 
 Select the example bridge, build both roles, and measure the client's handshake. The default build profile requests the `X25519MLKEM768` group and ECDSA P-256 with SHA-256 for `CertificateVerify`. The build can take several minutes. The default five warm-ups per process pair do not count toward the three requested samples.
 
+Each run needs credentials. The command below explicitly creates a disposable test set once. If you already have [compatible credentials](docs/submission.md#credentials), point `credentials` at their directory and use `--credentials` instead of `--generate-credentials`.
+
 ```sh
 work=$(mktemp -d)
+credentials="$work/credentials"
 ./tools/prepare-implementation.sh openssl &&
   ./bench.sh --build-only --out "$work/build" &&
   ./bench.sh --run-from "$work/build" --out "$work/s0" \
-    --scenario S0 --role client --auth server --repetitions 3
+    --generate-credentials "$credentials" --scenario S0 --role client --auth server --repetitions 3
 cat "$work/s0/cases.csv"
 ```
 
@@ -55,6 +58,7 @@ A blank `wall_ns` means no verified latency, not zero time. Read `cases.csv` for
 | [`--scenario`](#message-order-by-task) | S0 handshake; S1 client sends; S2 server greets; S3 request/reply; S4 greeting and request/reply; or `all` | S3 |
 | `--role` | `client`, `server`, or `both` (separate cases, never simultaneous instrumentation) | client |
 | `--auth` | `server`, `mtls`, or `both` | server |
+| [Credentials](docs/submission.md#credentials) | `--credentials DIR` uses existing files; `--generate-credentials NEW_DIR` creates a disposable P-256 set | Choose one for each run; neither is used with `--build-only` |
 | `--rtt-ms`, `--loss-pct` | Added round-trip delay and per-direction packet-loss probability, alone or together | 0 ms, 0% on the same veth |
 | `--warmups` | Warm-up connections required before sampling with each new process pair | 5 |
 | `--repetitions` | Number of verified latency samples to collect per case, not number of attempts | 2 |
@@ -63,11 +67,12 @@ A blank `wall_ns` means no verified latency, not zero time. Read `cases.csv` for
 
 Choose a different TLS profile when you **build**, with `--group`, `--signature`, and optionally `--cipher-suite`. By default the cipher suite is not pinned, but TURTLE records the actual suite for each verified profile. `--run-from` uses the sealed build profile; it cannot change it. Use `--build-only --out NEW_JOB` to change the profile or replace an incompatible build job. A bridge that cannot configure the requested profile must report it as unsupported, not substitute a default. See [TLS profile](docs/submission.md#tls-profile).
 
-Reuse the **same linked build** for a different question: how long does it take the server to handle a request and send the reply with mutual authentication, 20 ms added RTT and 1% loss?
+Reuse the **same linked build and credentials** for a different question: how long does it take the server to handle a request and send the reply with mutual authentication, 20 ms added RTT and 1% loss? The test helper creates both server and client credentials; if you supplied your own, make sure they include the client pair for mTLS.
 
 ```sh
 ./bench.sh --run-from "$work/build" --out "$work/s3" --scenario S3 --role server \
-  --auth mtls --rtt-ms 20 --loss-pct 1 --repetitions 100 --timeout-ms 120000
+  --credentials "$credentials" --auth mtls --rtt-ms 20 --loss-pct 1 \
+  --repetitions 100 --timeout-ms 120000
 cat "$work/s3/cases.csv" "$work/s3/runs/mtls-S3-server/network.csv"
 ```
 

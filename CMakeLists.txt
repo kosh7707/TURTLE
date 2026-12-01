@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(turtle VERSION 1.3.0 LANGUAGES CXX)
+project(turtle VERSION 1.4.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "TURTLE requires Linux")
@@ -30,8 +30,6 @@ add_custom_target(turtle-submission-roles ALL DEPENDS ${submission_objects})
 add_executable(turtle-submission-job src/controller/main.cpp src/network/network.cpp)
 target_include_directories(turtle-submission-job PRIVATE src)
 target_compile_options(turtle-submission-job PRIVATE -Wall -Wextra -Wpedantic)
-# The installed basename is part of the sealed-build layout.
-configure_file(tools/generate-test-certs.sh turtle-issue-test-leaves.sh COPYONLY)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     option(BUILD_TESTING "Build the TURTLE tests" OFF)
