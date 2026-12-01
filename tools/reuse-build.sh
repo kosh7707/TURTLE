@@ -10,18 +10,30 @@ build=$(realpath -e -- "$2") || exit 2
 shift 2
 case $mode in
     seal|verify) [ "$#" = 0 ] || exit 2;;
-    run) [ "$#" = 10 ] || [ "$#" = 11 ] || exit 2;;
+    run) [ "$#" -ge 10 ] && [ "$#" -le 12 ] || exit 2;;
     *) exit 2;;
 esac
 bad() { echo "Incomplete, changed, or relocated submission build: $build (use a freshly linked build job)" >&2; exit 2; }
 case "$build" in *'
 '*) bad;; esac
 receipt=$build/reuse.sha256
-version=turtle-submission-reuse-v3
+version=turtle-submission-reuse-v6
 if [ "$mode" != seal ]; then
     [ -f "$receipt" ] && [ ! -L "$receipt" ] &&
-        IFS= read -r version < "$receipt" || bad
-    case $version in turtle-submission-reuse-v2|turtle-submission-reuse-v3) ;; *) bad;; esac
+        IFS= read -r recorded_version < "$receipt" || bad
+    case $recorded_version in
+        "$version") ;;
+        turtle-submission-reuse-v2|turtle-submission-reuse-v3)
+            echo "Build receipt predates TLS profile sealing: $build (run --build-only in a fresh job)" >&2
+            exit 2;;
+        turtle-submission-reuse-v4)
+            echo "Build receipt predates the verified latency quota: $build (run --build-only in a fresh job)" >&2
+            exit 2;;
+        turtle-submission-reuse-v5)
+            echo "Build receipt predates application read witnesses: $build (run --build-only in a fresh job)" >&2
+            exit 2;;
+        *) bad;;
+    esac
 fi
 for dir in runtime bin prefix; do
     [ -d "$build/$dir" ] && [ ! -L "$build/$dir" ] || bad
@@ -91,22 +103,35 @@ wait_worker "$writer" || result=$?
 bins='bin/client bin/server runtime/turtle-submission-job runtime/turtle-issue-test-leaves.sh'
 files='module.txt client.map server.map implementation.d link-evidence.txt
        native.log native.exit native.ok native-arguments native-environment.sha256
-       submission.sha256 prefix.sha256 expected-libs.txt expected-libs.sha256'
+       submission.sha256 prefix.sha256 expected-libs.txt expected-libs.sha256 tls-profile'
 for required in $bins; do [ -x "$build/$required" ] || bad; done
 for required in $bins $files; do
     [ -f "$build/$required" ] && [ ! -L "$build/$required" ] || bad
 done
 [ "$(cat "$build/native.exit")" = 0 ] || bad
+profile_contents() {
+    [ "$(wc -c < "$build/tls-profile")" -le 18 ] || return 1
+    lines=0
+    while IFS= read -r id; do
+        lines=$((lines+1))
+        case $id in ''|*[!0-9]*|0[0-9]*) return 1;; esac
+        [ "${#id}" -le 5 ] && [ "$id" -le 65535 ] || return 1
+        [ "$lines" = 3 ] || [ "$id" != 0 ] || return 1
+        printf '%s\n' "$id"
+    done < "$build/tls-profile"
+    [ "$lines" = 3 ]
+}
+if [ "$mode" = seal ]; then
+    profile=$(profile_contents) && printf '%s\n' "$profile" | cmp -s - "$build/tls-profile" || bad
+fi
 setsid sh -c 'cd -- "$1"; shift; exec sha256sum -- "$@"' sha256sum \
     "$build" $bins $files > "$state/files.sha256" &
 reader=$!
 wait_worker "$reader" || bad
 {
     printf '%s\n' "$version" "$build"
-    # A version-only edit to a v2 receipt cannot opt an old controller in.
-    if [ "$version" = turtle-submission-reuse-v3 ]; then
-        printf '%s\n' 'timeout-policy=attempt-deadline-v1'
-    fi
+    printf '%s\n' 'timeout-policy=attempt-deadline-v1'
+    printf '%s\n' 'sample-policy=verified-latency-quota-v4'
     cat -- "$state/prefix.sha256" "$state/files.sha256"
 } > "$state/computed"
 check_stop
@@ -127,13 +152,6 @@ case $mode in
 esac
 check_stop
 if [ "$mode" = run ]; then
-    if [ "$version" = turtle-submission-reuse-v2 ]; then
-        if [ "$#" = 11 ]; then
-            echo '--timeout-ms is not supported by this legacy build; run --build-only in a fresh job.' >&2
-            exit 2
-        fi
-        echo 'Legacy build: using its original fixed timeouts. Build a fresh job to use --timeout-ms.' >&2
-    fi
     tool_path=/usr/sbin:/usr/bin:/sbin:/bin
     for utility in unshare ip tc ping; do
         PATH=$tool_path command -v "$utility" >/dev/null 2>&1 ||
@@ -146,13 +164,48 @@ if [ "$mode" = run ]; then
     case $area in
         existing) ;;
         new)
-            mkdir -p -- "$(dirname -- "$destination")"
-            mkdir -- "$destination";;
+            parent=$(dirname -- "$destination")
+            mkdir -p -- "$parent"
+            # Serialize the final nonexistence check and creation, not the run.
+            (
+                flock -x 8 || exit 2
+                [ ! -e "$destination" ] && [ ! -L "$destination" ] ||
+                    { echo "Run output already exists: $destination" >&2; exit 2; }
+                mkdir -- "$destination"
+            ) 8<"$parent";;
         default)
             mkdir -p -- "$destination"
             destination=$(mktemp -d -- "$destination/submission-XXXXXXXX");;
         *) exit 2;;
     esac
+    if [ -n "$6" ]; then
+        # Capture public input files before launch, not negotiated peer identity or live verification.
+        pending=$(mktemp -- "$destination/.credentials-public.XXXXXXXX")
+        if ! (
+            cd -- "$6" || exit 2
+            auth=$3
+            set -- ca.crt server.crt
+            case $auth in
+                both|mtls) set -- "$@" client.crt;;
+            esac
+            for file do
+                [ -f "$file" ] || { printf 'Missing regular public credential: %s/%s\n' "$PWD" "$file" >&2; exit 2; }
+            done
+            sha256sum -- "$@"
+        ) > "$pending"; then
+            echo 'Could not record external public credentials' >&2
+            exit 2
+        fi
+        check_stop
+        mv -T -- "$pending" "$destination/credentials-public.sha256"
+        pending=
+    fi
+    digest=$(sha256sum < "$state/computed")
+    pending=$(mktemp -- "$destination/.build-receipt.XXXXXXXX")
+    cp -- "$state/computed" "$pending"
+    check_stop
+    mv -T -- "$pending" "$destination/build-receipt.sha256"
+    pending=
     rm -rf -- "$state"
     state=
     # No worker or scratch remains; from here a stop must exit immediately
@@ -162,7 +215,6 @@ if [ "$mode" = run ]; then
     if [ "$area" != existing ]; then
         printf 'Build: %s\nResults: %s\n' "$(dirname -- "$build")" "$destination"
     fi
-    digest=$(sha256sum < "$build/reuse.sha256")
     TURTLE_BUILD_ID=${digest%% *}
     export TURTLE_BUILD_ID
     set -- "$build/runtime/turtle-submission-job" "$build" "$destination" "$@"

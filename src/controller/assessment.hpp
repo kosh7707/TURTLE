@@ -1,10 +1,12 @@
 #pragma once
 #include "controller/result.hpp"
+#include "evidence/application_schema.hpp"
 #include "evidence/csv.hpp"
 #include "evidence/maps.hpp"
 #include "evidence/transport_schema.hpp"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -30,16 +32,84 @@ inline bool match_hex(std::string_view hex, std::string_view bytes) noexcept {
   return true;
 }
 
-inline void check_application(const fs::path &path, const std::string &scenario, bool server) {
+struct ApplicationWitness {
+  bool valid = true;
+  uint64_t first_read = 0, first_reply = 0;
+};
+
+// Witness fields qualify timing; a contradiction here does not erase valid
+// plaintext evidence for a completed task.
+class ReadWitnessCheck {
+  const bool expected_;
+  ApplicationWitness result_;
+  uint64_t call_ = 0, last_time_ = 0, stream_end_ = 0;
+  bool last_was_greeting_ = false;
+
+public:
+  explicit ReadWitnessCheck(bool expected) noexcept : expected_(expected) {}
+
+  void inspect(const Record &row, std::string_view event, std::string_view message,
+               size_t bytes) {
+    if (!result_.valid)
+      return;
+    std::array<std::string_view, read_witness_fields.size()> raw;
+    for (size_t i = 0; i < raw.size(); ++i) {
+      const auto it = row.find(read_witness_fields[i]);
+      raw[i] = it == row.end() ? std::string_view{} : std::string_view(it->second);
+    }
+    if (!expected_ || event != "read_return") {
+      result_.valid = std::all_of(raw.begin(), raw.end(), [](auto field) { return field.empty(); });
+      return;
+    }
+    std::array<uint64_t, raw.size()> values{};
+    for (size_t i = 0; i < values.size(); ++i) {
+      const auto field = raw[i];
+      if (field.empty() || (field.size() > 1 && field.front() == '0')) {
+        result_.valid = false;
+        return;
+      }
+      const auto end = field.data() + field.size();
+      const auto [last, error] = std::from_chars(field.data(), end, values[i]);
+      if (error != std::errc{} || last != end) {
+        result_.valid = false;
+        return;
+      }
+    }
+    const auto [call, ns, begin, end] = values;
+    const bool split = call_ && call == call_ && last_was_greeting_ &&
+                       message == "SAD2" && ns == last_time_;
+    const bool next_call = call == call_ + 1 && ns >= last_time_;
+    if (!ns || (!split && !next_call) || begin != stream_end_ || end <= begin ||
+        end - begin != bytes) {
+      result_.valid = false;
+      return;
+    }
+    if (!call_)
+      result_.first_read = ns;
+    if (message == "SAD2" && !result_.first_reply)
+      result_.first_reply = ns;
+    call_ = call;
+    last_time_ = ns;
+    stream_end_ = end;
+    last_was_greeting_ = message == "SAD1";
+  }
+
+  ApplicationWitness result() const noexcept { return result_; }
+};
+
+inline ApplicationWitness check_application(const fs::path &path, const std::string &scenario,
+                                            bool server, bool expect_witness = false) {
   const char id = scenario_id(scenario);
   const auto [request, greet, reply] = scenario_shape(id);
   const std::string mismatch = "application transcript mismatch";
   CsvInput file(path);
   Record row;
+  ReadWitnessCheck witness(expect_witness);
   const auto next = [&](std::string_view event, std::string_view message) -> std::string_view {
     evidence(file.next(row) && row.at("event") == event && row.at("message") == message, mismatch);
     const auto &hex = row.at("hex");
     evidence(hex.size() % 2 == 0 && hex.size()/2 == number<size_t>(row.at("bytes")), "invalid application byte count");
+    witness.inspect(row, event, message, hex.size() / 2);
     return hex;
   };
   const auto transfer = [&](std::string_view event, std::string_view message,
@@ -80,6 +150,7 @@ inline void check_application(const fs::path &path, const std::string &scenario,
       read("SAD2", sad2);
   }
   evidence(!file.next(row), mismatch);
+  return witness.result();
 }
 inline uint64_t check_transport(const fs::path &path, uint64_t cf_record_end,
                                 const std::optional<WallInterval> &handshake) {
@@ -128,34 +199,6 @@ inline uint64_t check_transport(const fs::path &path, uint64_t cf_record_end,
   return receipt_time;
 }
 
-inline CounterResult verify_counters(const Record &measured, bool wall_available) {
-  const auto &status = measured.at("pmu_status"), &reason = measured.at("pmu_reason");
-  const auto &cycles = measured.at("cycles");
-  const auto &enabled = measured.at("pmu_enabled_ns"), &running = measured.at("pmu_running_ns");
-  using measure::CycleStatus;
-  if (status == measure::name(CycleStatus::available)) {
-    evidence(wall_available && reason.empty(), "invalid available counter status");
-    const auto time = number<uint64_t>(enabled);
-    evidence(time > 0 && time == number<uint64_t>(running), "invalid counter interval");
-    return {CycleStatus::available, number<uint64_t>(cycles), {}};
-  }
-
-  using namespace measure::cycle_diagnostic;
-  const auto *diagnostic = find(reason);
-  evidence(diagnostic && status == measure::name(diagnostic->status) && cycles.empty(),
-           "invalid unavailable counter status");
-  // The role reports an unobserved boundary before evaluating PMU status.
-  evidence(!wall_available == (diagnostic == &boundary_unobserved),
-           "invalid unavailable counter status");
-  if (diagnostic == &counter_not_continuously_scheduled) {
-    evidence(number<uint64_t>(running) < number<uint64_t>(enabled),
-             "invalid counter scheduling interval");
-  } else {
-    evidence(enabled.empty() && running.empty(), "unexpected counter interval");
-  }
-  return {diagnostic->status, std::nullopt, reason};
-}
-
 inline std::optional<uint64_t> optional_clock(std::string_view raw) {
   if (raw.empty())
     return std::nullopt;
@@ -165,7 +208,8 @@ inline std::optional<uint64_t> optional_clock(std::string_view raw) {
 }
 
 inline void assess_measurement(const Case &c, const Record &measured,
-                               const fs::path &transport_path, Result &result) {
+                               const fs::path &transport_path, const ApplicationWitness &app,
+                               Result &result) {
   evidence(measured.at("transport_status") == "complete", "continuous transport coverage not confirmed");
   const auto scenario = scenario_id(c.scenario);
   evidence(scenario != '\0', "invalid measurement scenario");
@@ -185,6 +229,12 @@ inline void assess_measurement(const Case &c, const Record &measured,
     evidence(wall_status == "unavailable" && wall.empty() && !(start && end),
              "invalid unavailable wall evidence");
   }
+  if (expected_event == Endpoint::reply_first_read) {
+    evidence(app.first_read && app.first_reply && (!start || *start <= app.first_read),
+             "invalid application read witness");
+    evidence(!end || *end == app.first_reply,
+             "application read witness does not match timing endpoint");
+  }
   const bool needs_finished_receipt = expected_event == Endpoint::cf_transport_receive;
   const auto &record_end = measured.at("cf_record_end");
   uint64_t receipt_offset = 0;
@@ -203,9 +253,6 @@ inline void assess_measurement(const Case &c, const Record &measured,
 
   result.wall = interval;
   result.event = expected_event;
-  // Invalid PMU records cannot erase a proved wall observation.
-  result.pmu.reason = "invalid_counter_evidence";
-  result.pmu = verify_counters(measured, interval.has_value());
   if (!result.wall)
     result.reason = needs_finished_receipt ? "client_finished_transport_receipt_unobserved" : "task_end_unobserved";
   else
@@ -233,47 +280,58 @@ inline void verify_tls_session(const Record &r, bool authenticate_peer) {
     evidence(r.at("peer_cert_present") == "1" && r.at("peer_verified") == "1", "peer authentication not confirmed");
 }
 
-inline void prove_task(const Case &c, const RoleEvidence &client, const RoleEvidence &server) {
-  const auto &cr = client.row, &sr = server.row;
-  evidence(cr.at("remote_port") == sr.at("local_port") && cr.at("local_port") == sr.at("remote_port") &&
-           number<uint16_t>(cr.at("local_port")) > 0 && number<uint16_t>(sr.at("local_port")) > 0,
-           "unmatched TCP connection");
-  verify_tls_session(cr, true);
-  verify_tls_session(sr, c.auth == "mtls");
-  if (scenario_shape(scenario_id(c.scenario)).greeting)
-    evidence(sr.at("server_first") == "1", "server-first greeting path not confirmed");
-  check_application(client.base + ".app.csv", c.scenario, false);
-  check_application(server.base + ".app.csv", c.scenario, true);
+inline ApplicationWitness prove_local_task(const Case &c, const RoleEvidence &role, bool server) {
+  const auto &r = role.row;
+  const auto local = number<uint16_t>(r.at("local_port")), remote = number<uint16_t>(r.at("remote_port"));
+  evidence(local && remote, "unmatched TCP connection");
+  evidence((server ? local : remote) == benchmark_server_port, "incorrect fixed server TCP port");
+  verify_tls_session(r, !server || c.auth == "mtls");
+  if (server && scenario_shape(scenario_id(c.scenario)).greeting)
+    evidence(r.at("server_first") == "1", "server-first greeting path not confirmed");
+  else
+    evidence(r.at("server_first").empty(), "unexpected server-first greeting");
+  const bool witness = !server && c.role == "client" &&
+                       endpoint(scenario_id(c.scenario), false) == Endpoint::reply_first_read;
+  return check_application(role.base + ".app.csv", c.scenario, server, witness);
 }
 
-inline void verify_metric_sources(const RoleEvidence &client, const RoleEvidence &server,
-                                  const fs::path &build, const std::vector<fs::path> &libs) {
+inline std::array<ApplicationWitness, 2> prove_task(const Case &c, const RoleEvidence &client,
+                                                     const RoleEvidence &server) {
+  const auto &cr = client.row, &sr = server.row;
+  evidence(cr.at("remote_port") == sr.at("local_port") && cr.at("local_port") == sr.at("remote_port"),
+           "unmatched TCP connection");
+  return {prove_local_task(c, client, false), prove_local_task(c, server, true)};
+}
+
+inline void verify_metric_source(const RoleEvidence &role, const fs::path &exe,
+                                 const std::vector<fs::path> &libs) {
   const char *setting = std::getenv("TURTLE_TCP_NODELAY");
   const char *tcp = setting && std::string_view(setting) == "off" ? "0" : "1";
-  evidence(client.row.at("tcp_nodelay") == tcp && server.row.at("tcp_nodelay") == tcp,
-           "socket TCP_NODELAY mismatch");
-  evidence(process_maps(client.base + ".maps", build / "bin/client", libs) == MapsState::matched &&
-           process_maps(server.base + ".maps", build / "bin/server", libs) == MapsState::matched,
+  evidence(role.row.at("tcp_nodelay") == tcp, "socket TCP_NODELAY mismatch");
+  evidence(process_maps(role.base + ".maps", exe, libs) == MapsState::matched,
            "linked library not verified in role maps");
 }
 
 inline void verify_unmeasured_peer(const Record &peer, const std::string &base) {
   const std::string issue = "unexpected instrumentation on unmeasured role";
-  for (const auto *key : {"wall_status", "pmu_status", "transport_status"})
+  for (const auto *key : {"wall_status", "transport_status"})
     evidence(peer.at(key) == "not_collected", issue);
-  for (const auto *key : {"wall_ns", "cycles", "start_ns", "end_ns", "end_event",
-                         "pmu_reason", "pmu_enabled_ns", "pmu_running_ns", "cf_record_end"})
+  for (const auto *key : {"wall_ns", "start_ns", "end_ns", "end_event", "cf_record_end"})
     evidence(peer.at(key).empty(), issue);
   evidence(!fs::exists(base + ".transport.csv"), issue);
 }
 
 // Reconcile the control claim and the owned PID before attributing a native
 // failure. Missing or contradictory receipts are not failed TLS exchanges.
-inline std::optional<AttemptState> native_failure(std::string_view status) {
+inline std::optional<AttemptState> native_failure(std::string_view status, std::string_view reason) {
   if (status == "unsupported")
     return AttemptState::unsupported;
   if (status == "unavailable")
     return AttemptState::insufficient_evidence;
+  // Direct TCP syscalls have attributable timeout status. A bridge error can
+  // leave errno stale and cannot be identified as transport loss from errno.
+  if (status == "timeout" && (reason == "tcp_connect" || reason == "tcp_accept"))
+    return AttemptState::timeout;
   if (status == "failed" || status == "timeout" || status == "aborted")
     return AttemptState::failed;
   return std::nullopt;
@@ -284,15 +342,31 @@ inline fs::path role_base(const fs::path &dir, const std::string &id, size_t sid
 }
 
 inline NativeErrorEvidence verify_native_error(const fs::path &dir, const std::string &id,
-                                                size_t side, pid_t expected_pid) {
+                                                size_t side, pid_t expected_pid, bool armed) {
   try {
     auto path = role_base(dir, id, side);
     path += ".csv";
     const auto row = read_role(path);
     const auto &status = row.at("status"), &reason = row.at("reason");
     evidence(number<pid_t>(row.at("pid")) == expected_pid, "role PID changed");
-    const auto known = native_failure(status);
+    const auto known = native_failure(status, reason);
     evidence(known.has_value(), "role result contradicts control reply");
+    if (known == AttemptState::timeout) {
+      evidence(!armed && reason == (side == 0 ? "tcp_connect" : "tcp_accept"),
+               "direct TCP timeout contradicts role or phase");
+      constexpr const char *downstream[] = {
+        "tcp_nodelay", "local_port", "remote_port", "wall_ns", "start_ns", "end_ns",
+        "tls13", "resumed", "early_data", "peer_cert_present", "peer_verified",
+        "server_first", "peer_signature_scheme", "cf_record_end"
+      };
+      const auto blank = [&](auto field) { return row.at(field).empty(); };
+      const auto &wall = row.at("wall_status"), &transport = row.at("transport_status");
+      evidence(std::all_of(std::begin(downstream), std::end(downstream), blank) &&
+               std::all_of(std::begin(profile_wire_fields), std::end(profile_wire_fields), blank) &&
+               ((wall == "unavailable" && transport == "incomplete") ||
+                (wall == "not_collected" && transport == "not_collected")),
+               "direct TCP timeout contains post-connect evidence");
+    }
     return {known, status + ":" + reason};
   } catch (const std::exception &e) {
     return {std::nullopt, "unverified:" + std::string(e.what())};
@@ -301,7 +375,8 @@ inline NativeErrorEvidence verify_native_error(const fs::path &dir, const std::s
 
 inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
                      const fs::path &build, const std::vector<fs::path> &libs,
-                     pid_t client_pid, pid_t server_pid, const ExchangeReport &exchange) {
+                     pid_t client_pid, pid_t server_pid, const ExchangeReport &exchange,
+                     const Profile &profile) {
   Result result;
   const std::array expected_pid{client_pid, server_pid};
   std::array<std::optional<RoleEvidence>, 2> records;
@@ -311,8 +386,8 @@ inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
 
   for (size_t side = 0; side < exchange.terminal.size(); ++side) {
     const auto claim = exchange.terminal[side];
-    publication_failed[side] = claim == ControlReply::task_evidence_error ||
-                               claim == ControlReply::metrics_error;
+    publication_failed[side] = publication_error_reply(claim);
+    result.terminal_evidence_fault |= publication_failed[side];
     if (claim == ControlReply::absent) {
       diagnostics[side] = "not_reported:";
       continue;
@@ -322,13 +397,16 @@ inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
       continue;
     }
 
-    if (claim == ControlReply::native_error) {
+    if (native_error_reply(claim)) {
       // Released attempts already verified the claim while receiving ERROR.
       // A preparation failure has no peer grace to shorten; verify it here.
       const auto native = exchange.native[side] ? *exchange.native[side]
-          : verify_native_error(dir, id, side, expected_pid[side]);
+          : verify_native_error(dir, id, side, expected_pid[side], exchange.armed[side]);
       failures[side] = native.failure;
       diagnostics[side] = native.diagnostic;
+      result.terminal_evidence_fault |= !native.failure;
+      if (publication_failed[side])
+        diagnostics[side] += "; role evidence publication failed";
       continue;
     }
 
@@ -337,10 +415,11 @@ inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
       const auto &status = record.row.at("status"), &reason = record.row.at("reason");
       evidence(number<pid_t>(record.row.at("pid")) == expected_pid[side], "role PID changed");
       evidence((claim == ControlReply::done || claim == ControlReply::metrics_error) &&
-               status == "passed", "role result contradicts control reply");
+               status == "passed" && reason.empty(), "role result contradicts control reply");
       diagnostics[side] = publication_failed[side] ? "unverified:evidence publication failed"
                                                     : status + ":" + reason;
     } catch (const std::exception &e) {
+      result.terminal_evidence_fault = true;
       records[side].reset();
       diagnostics[side] = "unverified:" + std::string(e.what());
     }
@@ -349,26 +428,69 @@ inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
   const auto native = std::find_if(failures.begin(), failures.end(), [](const auto &failure) { return failure.has_value(); });
   if (native != failures.end()) {
     // Preserve the public priority of explicit bridge limitations.
-    result.state = std::find(failures.begin(), failures.end(), AttemptState::unsupported) != failures.end()
-                       ? AttemptState::unsupported
-                   : std::find(failures.begin(), failures.end(), AttemptState::insufficient_evidence) != failures.end()
-                       ? AttemptState::insufficient_evidence : AttemptState::failed;
+    for (auto state : {AttemptState::unsupported, AttemptState::insufficient_evidence,
+                       AttemptState::failed, AttemptState::timeout})
+      if (std::find(failures.begin(), failures.end(), state) != failures.end()) {
+        result.state = state;
+        break;
+      }
     result.task = TaskProof::rejected;
   }
-  if (exchange.received(ControlReply::native_error)) {
+  const bool premature_done = !exchange.released && exchange.received(ControlReply::done);
+  result.terminal_evidence_fault |= premature_done;
+  const auto *client_record = records[0] ? &records[0]->row : nullptr;
+  const auto *server_record = records[1] ? &records[1]->row : nullptr;
+  const bool measure_server = c.role == "server";
+  const bool mtls = c.auth == "mtls";
+  const auto profile_error = [&] {
+    return check_profile(profile, client_record, server_record, measure_server, mtls, result.profile);
+  };
+
+  // DONE declares that this role published its own complete evidence. In a
+  // partial exchange, check that claim without asking for the missing peer.
+  if (exchange.released && (!client_record || !server_record)) {
+    for (size_t side = 0; side < records.size(); ++side) {
+      if (exchange.terminal[side] != ControlReply::done || !records[side])
+        continue;
+      try {
+        const auto &role = *records[side];
+        const bool server = side == 1;
+        const auto app = prove_local_task(c, role, server);
+        const auto *error = profile_error();
+        evidence(!*error, error);
+        verify_metric_source(role, build / (server ? "bin/server" : "bin/client"), libs);
+        evidence(app.valid, "invalid application read witness");
+        if (server == measure_server) {
+          Result local;
+          assess_measurement(c, role.row, role.base + ".transport.csv", app, local);
+          evidence(local.wall.has_value(), local.reason);
+        } else {
+          verify_unmeasured_peer(role.row, role.base);
+        }
+      } catch (const std::exception &e) {
+        diagnostics[side] = "unverified:" + std::string(e.what());
+        result.terminal_evidence_fault = true;
+      }
+    }
+  }
+
+  if (std::any_of(exchange.terminal.begin(), exchange.terminal.end(), native_error_reply)) {
     result.reason = "client:" + diagnostics[0] + "; server:" + diagnostics[1];
+    if (premature_done)
+      result.reason += "; roles reported success before the task was released";
     return result;
   }
 
-  if (!exchange.released && exchange.received(ControlReply::done)) {
-    result.task = TaskProof::rejected;
-    result.reason = "roles reported success before the task was released";
-    return result;
-  }
   if (publication_failed[0] || publication_failed[1])
     result.reason = std::string("role evidence publication failed: ") +
         (publication_failed[0] && publication_failed[1] ? "client and server" :
          publication_failed[0] ? "client" : "server");
+  if (premature_done) {
+    result.task = TaskProof::rejected;
+    if (!result.reason.empty()) result.reason += "; ";
+    result.reason += "roles reported success before the task was released";
+    return result;
+  }
   if (exchange.received(ControlReply::task_evidence_error))
     return result;
   if (!records[0] || !records[1]) {
@@ -381,17 +503,25 @@ inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
   try {
     evidence(exchange.synchronized(), "roles did not complete the released task");
     const auto &client = *records[0], &server = *records[1];
-    prove_task(c, client, server);
+    const auto app = prove_task(c, client, server);
     result.task = TaskProof::verified;
-    // An explicit publication failure vetoes metrics, even with proof of Task.
+    const auto *error = profile_error();
+    if (*error) {
+      if (!result.reason.empty()) result.reason += "; ";
+      result.reason += error;
+    }
+    // Profile agreement and successful publication are mandatory for metric adoption.
     if (!result.reason.empty())
       return result;
 
-    verify_metric_sources(client, server, build, libs);
+    verify_metric_source(client, build / "bin/client", libs);
+    verify_metric_source(server, build / "bin/server", libs);
+    evidence(app[0].valid && app[1].valid, "invalid application read witness");
     const auto &peer = c.role == "server" ? client : server;
     verify_unmeasured_peer(peer.row, peer.base);
     const auto &measured = c.role == "server" ? server : client;
-    assess_measurement(c, measured.row, measured.base + ".transport.csv", result);
+    assess_measurement(c, measured.row, measured.base + ".transport.csv",
+                       app[c.role == "server"], result);
   } catch (const std::exception &e) {
     if (!result.reason.empty())
       result.reason += "; ";

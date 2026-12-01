@@ -1,5 +1,6 @@
 #pragma once
 
+#include "evidence/application_schema.hpp"
 #include "evidence/csv.hpp"
 #include "evidence/maps.hpp"
 #include "role/trial.hpp"
@@ -60,12 +61,20 @@ enum class Publication { complete, metrics_unavailable, task_unavailable };
 
 inline void write_application(std::ostream &out, const AppLog &app) {
   constexpr char hex[] = "0123456789abcdef";
-  out << "event,message,bytes,hex\n";
+  out << application_header << '\n';
   for (const auto &row : app.captured()) {
     out << row.event << ',' << row.message << ',' << row.size << ',';
     for (size_t i = 0; i < row.size; ++i) {
       const auto byte = static_cast<unsigned char>(row.data[i]);
       out << hex[byte >> 4] << hex[byte & 15];
+    }
+    if (row.read.call) {
+      out << ',' << row.read.call << ',';
+      if (row.read.ns)
+        out << row.read.ns;
+      out << ',' << row.read.begin << ',' << row.read.begin + row.size;
+    } else {
+      out << ",,,,";
     }
     out << '\n';
   }
@@ -94,16 +103,7 @@ inline void write_interval(std::ostream &out, const Interval::Evidence &timing) 
   out << ',';
   if (timing.end)
     out << timing.end;
-  out << ',' << (timing.measured ? name(timing.event) : "") << ',';
-  const auto [diagnostic, delta] = timing.assess_counter();
-  if (delta && delta->cycles)
-    out << *delta->cycles;
-  out << ',' << measure::name(diagnostic.status) << ',' << diagnostic.reason << ',';
-  if (delta)
-    out << delta->enabled_ns;
-  out << ',';
-  if (delta)
-    out << delta->running_ns;
+  out << ',' << (timing.measured ? name(timing.event) : "");
 }
 
 // A worker never owns the live Trial, socket, or callback context.
@@ -140,6 +140,37 @@ struct FinalEvidenceBatch {
     out << ',' << (!transport ? "not_collected" : transport->complete ? "complete" : "incomplete") << ',';
     if (transport && transport->offset)
       out << transport->offset;
+    out << ',';
+    if (session.peer_signature_scheme)
+      out << session.peer_signature_scheme;
+    const auto hello = transport && transport->complete && transport->storage.hello
+                           ? transport->storage.hello->evidence() : HelloEvidence{};
+    out << ',';
+    if (hello.client_shares) {
+      const auto &shares = *hello.client_shares;
+      if (!shares.count)
+        out << "none";
+      for (size_t i = 0; i < shares.count; ++i) {
+        if (i)
+          out << ':';
+        out << shares.ids[i];
+      }
+    }
+    out << ',';
+    if (hello.selection && hello.selection->group)
+      out << hello.selection->group;
+    out << ',';
+    if (hello.selection)
+      out << hello.selection->suite;
+    out << ',';
+    if (hello.hrr)
+      out << (*hello.hrr ? 1 : 0);
+    out << ',';
+    if (hello.selection)
+      out << (hello.selection->psk ? 1 : 0);
+    out << ',';
+    if (hello.offered_psk)
+      out << (*hello.offered_psk ? 1 : 0);
     out << '\n';
   }
 
@@ -155,8 +186,9 @@ struct FinalEvidenceBatch {
         files.publish(".transport.csv", [&](std::ostream &out) { write_transport(out, *transport); });
     // Commit the receipt last; a native failure remains attributable even if
     // its incomplete app transcript cannot be written.
-    if ((passed && !app_written) ||
-        !files.publish(".csv", [&](std::ostream &out) { write_role(out); }))
+    const bool receipt_written = (!passed || app_written) &&
+        files.publish(".csv", [&](std::ostream &out) { write_role(out); });
+    if (!app_written || !receipt_written)
       return Publication::task_unavailable;
     return transport_written ? Publication::complete : Publication::metrics_unavailable;
   }
@@ -240,7 +272,7 @@ private:
         const auto status = job->batch.publish(job->files);
         TransportTrace::Storage trace;
         if (job->batch.transport)
-          trace = std::move(job->batch.transport->rows);
+          trace = std::move(job->batch.transport->storage);
         job.reset();
         lock.lock();
         report_.final = status;

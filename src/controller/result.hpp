@@ -1,7 +1,7 @@
 #pragma once
 
 #include "benchmark/scenario.hpp"
-#include "measure/perf.hpp"
+#include "controller/profile.hpp"
 #include "protocol/control.hpp"
 
 #include <array>
@@ -21,6 +21,7 @@ struct NativeErrorEvidence {
 struct ExchangeReport {
   std::array<ControlReply, 2> terminal{ControlReply::absent, ControlReply::absent};
   bool released = false;
+  std::array<bool, 2> armed{};
   std::array<std::optional<NativeErrorEvidence>, 2> native{};
 
   bool received(ControlReply reply) const noexcept {
@@ -59,19 +60,14 @@ struct WallInterval {
   std::uint64_t elapsed() const noexcept { return end - start; }
 };
 
-struct CounterResult {
-  measure::CycleStatus status = measure::CycleStatus::unavailable;
-  std::optional<std::uint64_t> cycles;
-  std::string reason;
-};
-
 struct Result {
   AttemptState state = AttemptState::insufficient_evidence;
   TaskProof task = TaskProof::unproved;
   std::optional<WallInterval> wall;
   std::optional<Endpoint> event;
-  CounterResult pmu;
   std::string reason;
+  ProfileObservation profile;
+  bool terminal_evidence_fault = false;
 };
 
 } // namespace turtle::submission

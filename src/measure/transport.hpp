@@ -1,6 +1,7 @@
 #pragma once
 
 #include "evidence/transport_schema.hpp"
+#include "measure/hello.hpp"
 #include "measure/interval.hpp"
 
 #include <turtle/implementation.hpp>
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <thread>
@@ -31,7 +33,10 @@ class TransportTrace {
   };
 
 public:
-  using Storage = std::vector<Row>;
+  struct Storage {
+    std::vector<Row> rows;
+    std::unique_ptr<HelloCapture> hello;
+  };
 
 private:
   struct ClientFinished {
@@ -44,9 +49,8 @@ private:
     size_t header_size = 0, remaining = 0;
     bool protected_record = false;
 
-    uint64_t received_bytes = 0, last_recv_begin = 0, offset = 0;
+    uint64_t received_bytes = 0, offset = 0;
     size_t proved_row = 0; // one-based; zero means no proof
-    measure::CycleSnapshot last_recv_pmu{}, finished_pmu{};
     bool accepting = false, invalid = false;
 
     explicit ClientFinished(Interval &interval) noexcept : interval(interval) {}
@@ -60,13 +64,14 @@ private:
   const std::thread::id owner_ = std::this_thread::get_id();
   std::array<Call, 2> pending_{};
   // Callbacks reuse initialized storage and never allocate or grow it.
-  Storage rows_;
+  Storage storage_;
   size_t count_ = 0;
   bool covered_ = false, opened_ = false, closed_ = false;
   bool incomplete_attachment_ = false;
   std::atomic<bool> invalid_{false};
   bool sent_ = false, received_ = false;
   std::optional<ClientFinished> receipt_;
+  const bool local_server_;
 
   void invalidate() noexcept { invalid_.store(true, std::memory_order_relaxed); }
 
@@ -90,10 +95,6 @@ private:
       return;
     }
     receipt.offset = end_offset;
-    // Only the last positive read's counter snapshot is retained. An older
-    // matching row can establish wall time but not a cycle interval.
-    if (end_offset > receipt.last_recv_begin)
-      receipt.finished_pmu = receipt.last_recv_pmu;
   }
 
   static void coverage(void *context, int active) noexcept {
@@ -137,14 +138,17 @@ private:
       if (!trace.covered_ || !call.start || now < call.start ||
           requested != call.requested || (sent != 0 && sent != 1) ||
           (result > 0 && (!bytes || static_cast<size_t>(result) > requested)) ||
-          trace.count_ == trace.rows_.size()) {
+          trace.count_ == trace.storage_.rows.size()) {
         trace.invalidate();
       } else {
-        trace.rows_[trace.count_++] = {call, now, result, sent != 0};
+        trace.storage_.rows[trace.count_++] = {call, now, result, sent != 0};
         trace.sent_ |= sent != 0 && result > 0;
         trace.received_ |= sent == 0 && result > 0;
         if (!sent && result > 0 && trace.receipt_)
           trace.received(bytes, static_cast<size_t>(result));
+        if (result > 0)
+          trace.storage_.hello->observe(trace.local_server_, sent != 0,
+                                       {bytes, static_cast<size_t>(result)});
         call = {};
       }
     }
@@ -153,17 +157,22 @@ private:
 
 public:
   struct Evidence {
-    Storage rows;
+    Storage storage;
     size_t count, proved_row;
     uint64_t offset;
     bool complete;
 
-    auto captured() const noexcept { return std::span(rows).first(count); }
+    auto captured() const noexcept { return std::span(storage.rows).first(count); }
   };
 
-  explicit TransportTrace(Interval *receipt_interval = nullptr, Storage reusable = {})
-      : rows_(std::move(reusable)) {
-    rows_.resize(max_transport_rows);
+  explicit TransportTrace(Interval *receipt_interval = nullptr, Storage reusable = {},
+                          bool local_server = false)
+      : storage_(std::move(reusable)), local_server_(local_server) {
+    storage_.rows.resize(max_transport_rows);
+    if (storage_.hello)
+      storage_.hello->reset();
+    else
+      storage_.hello = std::make_unique<HelloCapture>();
     if (receipt_interval)
       receipt_.emplace(*receipt_interval);
   }
@@ -191,11 +200,12 @@ public:
   }
 
   // Called after hooks are detached and the TLS object is gone. The writer
-  // receives owned rows and scalar proof, never the live callback context.
+  // receives owned rows and Hello bytes, never the live callback context.
   Evidence take_evidence() && noexcept {
     const auto proved_row = receipt_ ? receipt_->proved_row : 0;
-    return {std::move(rows_), count_, proved_row,
-            proved_row ? receipt_->offset : 0, complete()};
+    const bool covered = complete();
+    return {std::move(storage_), count_, proved_row,
+            proved_row ? receipt_->offset : 0, covered};
   }
 };
 
@@ -245,13 +255,9 @@ inline void TransportTrace::received(const unsigned char *bytes, size_t size) no
     receipt.invalid = true;
     return;
   }
-  receipt.last_recv_begin = receipt.received_bytes;
   receipt.received_bytes += size;
   if (!receipt.accepting || receipt.invalid || receipt.offset)
     return;
-  // The return clock was already captured above. Bracket that same return
-  // with the PMU read before doing any record parsing.
-  receipt.last_recv_pmu = receipt.interval.sample_counter();
   receipt.observe_records(bytes, size);
 }
 
@@ -261,13 +267,13 @@ inline void TransportTrace::prove_client_finished() noexcept {
   auto &receipt = *receipt_;
   uint64_t received = 0;
   for (size_t i = 0; i < count_; ++i) {
-    const auto &row = rows_[i];
+    const auto &row = storage_.rows[i];
     if (row.sent || row.result <= 0)
       continue;
     // The capture-side cumulative was checked for overflow for every read.
     received += static_cast<uint64_t>(row.result);
     if (receipt.offset <= received) {
-      if (receipt.interval.finish_at(row.end, receipt.finished_pmu))
+      if (receipt.interval.finish_at(row.end))
         receipt.proved_row = i + 1;
       return;
     }

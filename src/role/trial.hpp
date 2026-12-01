@@ -36,10 +36,7 @@ struct Outcome {
 };
 
 [[noreturn]] inline void io_failure(const char *operation) {
-  const int code = errno;
-  const bool timeout = code == EAGAIN || code == EWOULDBLOCK || code == ETIMEDOUT ||
-                       code == EINPROGRESS;
-  throw Outcome{timeout ? AttemptStatus::timeout : AttemptStatus::failed, operation};
+  throw Outcome{AttemptStatus::failed, operation};
 }
 
 inline void check(turtle_status status) {
@@ -50,24 +47,35 @@ inline void check(turtle_status status) {
 }
 
 class AppLog {
+public:
+  struct ReadStamp {
+    size_t call;
+    uint64_t ns;
+    size_t begin;
+  };
+
+private:
   struct Row {
     const char *event;
     const char *message;
     std::array<char, sad1.size()> data{};
     size_t size;
+    ReadStamp read;
   };
 
   std::array<Row, 64> rows_{};
   size_t count_ = 0;
 
 public:
-  bool add(const char *event, const char *message, string_view bytes) noexcept {
+  bool add(const char *event, const char *message, string_view bytes,
+           ReadStamp read = {}) noexcept {
     if (count_ == rows_.size() || bytes.size() > rows_[0].data.size())
       return false;
     auto &row = rows_[count_++];
     row.event = event;
     row.message = message;
     row.size = bytes.size();
+    row.read = read;
     if (row.size)
       std::memcpy(row.data.data(), bytes.data(), row.size);
     return true;
@@ -94,8 +102,9 @@ class Trial {
   AppLog app_;
   std::optional<turtle_session_info> session_;
 
-  void log(const char *event, const char *message = "", string_view data = {}) {
-    app_log_complete_ &= app_.add(event, message, data);
+  void log(const char *event, const char *message = "", string_view data = {},
+           AppLog::ReadStamp read = {}) {
+    app_log_complete_ &= app_.add(event, message, data, read);
   }
 
   void begin() noexcept {
@@ -164,6 +173,8 @@ class Trial {
     std::array<char, sad1.size() + sad2.size()> bytes{};
     const size_t total = first.size() + second.size();
     size_t have = 0;
+    size_t read_call = 0;
+    const bool witness = interval_.measured() && end_ == Endpoint::reply_first_read;
     const size_t reply_begin = second.empty() ? 0 : first.size();
     while (have != total) {
       errno = 0;
@@ -173,6 +184,8 @@ class Trial {
       const auto n = turtle_app_recv(tls,
                                     reinterpret_cast<unsigned char *>(bytes.data() + have),
                                     total - have);
+      // Use the same clock reading for the witness and the reply boundary.
+      const auto returned = witness && n > 0 ? monotonic_ns() : 0;
       accepting_session_ = false;
       if (n < 0)
         io_failure("tls_app_read");
@@ -181,13 +194,17 @@ class Trial {
       if (static_cast<size_t>(n) > total - have)
         throw Outcome{AttemptStatus::failed, "invalid_read_length"};
       const auto next = have + static_cast<size_t>(n);
-      if ((end_ == Endpoint::greeting_full_read && next == total) ||
-          (end_ == Endpoint::reply_first_read && have <= reply_begin && next > reply_begin))
+      if (end_ == Endpoint::greeting_full_read && next == total)
         interval_.stop();
+      if (witness && have <= reply_begin && next > reply_begin)
+        interval_.finish_at(returned);
       const string_view received(bytes.data(), next);
+      if (witness)
+        ++read_call;
       if (have < first.size()) {
         log("read_return", message,
-            received.substr(have, std::min(next, first.size()) - have));
+            received.substr(have, std::min(next, first.size()) - have),
+            {read_call, returned, have});
         if (next >= first.size()) {
           auto actual = received.substr(0, first.size());
           if (actual != first)
@@ -199,7 +216,8 @@ class Trial {
       }
       if (next > first.size()) {
         const auto offset = std::max(have, first.size());
-        log("read_return", "SAD2", received.substr(offset, next - offset));
+        log("read_return", "SAD2", received.substr(offset, next - offset),
+            {read_call, returned, offset});
         if (next == total) {
           auto actual = received.substr(first.size());
           if (actual != second)
@@ -289,7 +307,7 @@ public:
 
   TrialEvidence evidence() const noexcept {
     return {app_,
-            session_.value_or(turtle_session_info{-1, -1, -1, -1, -1}),
+            session_.value_or(turtle_session_info{-1, -1, -1, -1, -1, 0}),
             greeting_accepted_ == sad1.size() && !invalid_report_};
   }
 };

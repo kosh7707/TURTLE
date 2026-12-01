@@ -8,6 +8,7 @@
 #include <charconv>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -69,6 +70,10 @@ Fd listener(const sockaddr_in &a) {
   return fd;
 }
 
+[[noreturn]] void connection_failure(const char *operation) {
+  throw Outcome{errno == ETIMEDOUT ? AttemptStatus::timeout : AttemptStatus::failed, operation};
+}
+
 Fd connect_socket(const sockaddr_in &a, int listening_fd) {
   if constexpr (server) {
     int fd;
@@ -76,12 +81,12 @@ Fd connect_socket(const sockaddr_in &a, int listening_fd) {
       fd = accept4(listening_fd, nullptr, nullptr, SOCK_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0)
-      io_failure("tcp_accept");
+      connection_failure("tcp_accept");
     return Fd(fd);
   } else {
     auto fd = tcp_socket();
     if (connect(fd.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a) != 0)
-      io_failure("tcp_connect");
+      connection_failure("tcp_connect");
     return fd;
   }
 }
@@ -186,22 +191,22 @@ public:
   }
 };
 
-ControlReply terminal_reply(const Outcome &outcome, const EvidenceWriter::Report &report) {
-  using enum ControlReply;
-  if (!outcome.passed())
-    return native_error;
-  if (report.final == Publication::task_unavailable)
-    return task_evidence_error;
-  if (!report.maps_written || report.final != Publication::complete)
-    return metrics_error;
-  return done;
-}
-
 struct NativeAttempt {
   SocketEvidence socket;
   Outcome outcome;
-  bool keep_running = true;
+  bool keep_running = true, maps_expected = false;
 };
+
+ControlReply terminal_reply(const NativeAttempt &attempt, const EvidenceWriter::Report &report) {
+  using enum ControlReply;
+  const bool metrics_available = report.final == Publication::complete &&
+                                 (!attempt.maps_expected || report.maps_written);
+  if (!attempt.outcome.passed())
+    return metrics_available ? native_error : native_publication_error;
+  if (report.final == Publication::task_unavailable)
+    return task_evidence_error;
+  return metrics_available ? done : metrics_error;
+}
 
 struct Role {
   sockaddr_in target;
@@ -210,6 +215,7 @@ struct Role {
   char scenario;
   bool mutual;
   std::string ca, cert, key;
+  std::uint16_t group, signature, suite;
   int nodelay;
   std::optional<Fd> listening;
 
@@ -223,7 +229,8 @@ struct Role {
                                 server ? (mutual ? "client.turtle.test" : nullptr)
                                        : "localhost",
                                 &trial, Trial<server>::report_session,
-                                server ? Trial<server>::greeting_written : nullptr};
+                                server ? Trial<server>::greeting_written : nullptr,
+                                group, signature, suite};
     NativeAttempt result;
     try {
       auto fd = connect_socket(target, listening ? listening->get() : -1);
@@ -234,6 +241,8 @@ struct Role {
       errno = 0;
       std::unique_ptr<turtle_tls, decltype(&turtle_tls_free)> tls(
           turtle_tls_setup(&cfg, fd.get()), turtle_tls_free);
+      if (!tls && errno == ENOTSUP)
+        throw Outcome{AttemptStatus::unsupported, "tls_profile_unsupported"};
       if (!tls)
         io_failure("tls_setup");
 
@@ -257,6 +266,7 @@ struct Role {
       // Close the data path before evidence; the writer can finish maps while
       // a native handle is being freed.
       shutdown(fd.get(), SHUT_RDWR);
+      result.maps_expected = true;
       try {
         writer.submit_maps(files, capture_maps());
       } catch (const std::exception &e) {
@@ -277,7 +287,7 @@ struct Role {
     const bool collect_receipt = measured && boundary == Endpoint::cf_transport_receive;
     std::optional<TransportTrace> trace;
     if (measured)
-      trace.emplace(collect_receipt ? &interval : nullptr, std::move(next_trace));
+      trace.emplace(collect_receipt ? &interval : nullptr, std::move(next_trace), server);
     auto native = execute_tls(trial, trace ? &*trace : nullptr, collect_receipt, files, writer);
     native.outcome = trial.final_outcome(native.outcome);
     if (collect_receipt && native.outcome.passed() && trial.receipt_session_proved())
@@ -292,14 +302,14 @@ struct Role {
     }
     auto report = writer.finish();
     next_trace = std::move(report.trace);
-    response(terminal_reply(native.outcome, report));
+    response(terminal_reply(native, report));
     return native.keep_running;
   }
 };
 
 int run(int argc, char **argv) {
   require(fcntl(role_control_fd, F_SETFD, FD_CLOEXEC) == 0, "missing controller channel");
-  require(argc == 8, "expected HOST PORT CASE_DIR measured|peer SCENARIO AUTH CREDENTIAL_DIR");
+  require(argc == 11, "expected HOST PORT CASE_DIR measured|peer SCENARIO AUTH CREDENTIAL_DIR GROUP SIGNATURE SUITE");
   const auto *setting = std::getenv("TURTLE_TCP_NODELAY");
   const string_view policy = setting ? setting : "on";
   require(policy == "on" || policy == "off", "invalid TCP_NODELAY setting");
@@ -314,10 +324,14 @@ int run(int argc, char **argv) {
     return (credentials / (std::string(role) + suffix)).string();
   };
   const bool mutual = auth == "mtls";
+  const auto group = number<std::uint16_t>(argv[8]);
+  const auto signature = number<std::uint16_t>(argv[9]);
+  const auto suite = number<std::uint16_t>(argv[10]);
+  require(group && signature, "invalid TLS profile");
   Role runner{address(argv[1], argv[2]), argv[3], mode == "measured", task,
               mutual, (credentials / "ca.crt").string(),
               server || mutual ? leaf(".crt") : "", server || mutual ? leaf(".key") : "",
-              policy == "on", std::nullopt};
+              group, signature, suite, policy == "on", std::nullopt};
   require(fs::is_directory(runner.output), "invalid evidence directory");
   if constexpr (server)
     runner.listening.emplace(listener(runner.target));

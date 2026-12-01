@@ -82,7 +82,10 @@ check_slot() {
     for file in build.sh implementation.cpp; do
         if [ -L "$file" ] || { [ -e "$file" ] &&
             { [ ! -f "$file" ] || ! is_starter "$file" "$file"; }; }; then
-            reject "Keeping implementations/$file: it is not the untouched starter. Save your work elsewhere before selecting an example."
+            reject "Keeping implementations/$file: it is not the untouched starter.
+To switch examples, move any existing implementations/build.sh and implementations/implementation.cpp
+to a backup directory outside this checkout, then rerun tools/prepare-implementation.sh $name
+from the checkout root. Native source directories need not move."
         fi
     done
 }

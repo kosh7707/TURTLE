@@ -5,14 +5,16 @@
 
 namespace turtle::submission {
 
+class PeerCleanupExpired final : public std::runtime_error {
+public:
+  PeerCleanupExpired() : std::runtime_error("peer did not finish before cleanup cutoff") {}
+};
+
 class Exchange {
   ExchangeReport report_;
 
-  static bool publication_failed(ControlReply reply) {
-    return reply == ControlReply::task_evidence_error || reply == ControlReply::metrics_error;
-  }
   bool early_terminal(size_t side, ControlReply reply) {
-    if (reply != ControlReply::native_error && reply != ControlReply::done)
+    if (!terminal_reply(reply))
       return false;
     report_.terminal[side] = reply;
     return true;
@@ -20,15 +22,14 @@ class Exchange {
 
   bool await_armed(RoleProcess::Pending pending, Clock::time_point until) {
     const auto roles = pending;
-    std::array<bool, 2> armed{};
     for (size_t n = 0; n < roles.size(); ++n) {
       const auto [side, word] = RoleProcess::next_reply(pending, until);
       const auto reply = parse_reply(word);
       if (early_terminal(side, reply))
         return false;
-      if (reply != ControlReply::armed || armed[side])
+      if (reply != ControlReply::armed || report_.armed[side])
         throw std::runtime_error("invalid preparation reply");
-      armed[side] = true;
+      report_.armed[side] = true;
       // Do not stop reading this role while its peer is still preparing.
       pending[side] = roles[side];
     }
@@ -50,7 +51,7 @@ class Exchange {
           unreadable = std::current_exception();
       }
     }
-    if (report_.received(ControlReply::native_error) || report_.received(ControlReply::done))
+    if (std::any_of(report_.terminal.begin(), report_.terminal.end(), terminal_reply))
       return false;
     if (unreadable)
       std::rethrow_exception(unreadable);
@@ -59,13 +60,23 @@ class Exchange {
 
   void await_terminal(RoleProcess::Pending pending, Clock::time_point until,
                       const auto &confirm_native_error) {
+    const auto attempt_deadline = until;
+    const auto next_reply = [&] {
+      try {
+        return RoleProcess::next_reply(pending, until);
+      } catch (const RoleDeadlineExpired &) {
+        if (until < attempt_deadline)
+          throw PeerCleanupExpired{};
+        throw;
+      }
+    };
     for (size_t n = 0; n < pending.size(); ++n) {
-      const auto [side, word] = RoleProcess::next_reply(pending, until);
+      const auto [side, word] = next_reply();
       const auto reply = parse_reply(word);
-      if (reply != ControlReply::done && reply != ControlReply::native_error && !publication_failed(reply))
+      if (!terminal_reply(reply))
         throw std::runtime_error("invalid completion reply");
       report_.terminal[side] = reply;
-      if (reply == ControlReply::native_error) {
+      if (native_error_reply(reply)) {
         report_.native[side] = confirm_native_error(side);
         // An unconfirmed word must not cut short the peer's attempt.
         if (report_.native[side]->failure)

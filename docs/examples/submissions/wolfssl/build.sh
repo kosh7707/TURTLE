@@ -19,6 +19,7 @@ done
 src=$(CDPATH='' cd -- ./wolfssl && pwd -P)
 cmake -S "$src" -B "$work" \
     -DBUILD_SHARED_LIBS=ON -DWOLFSSL_EXAMPLES=no -DWOLFSSL_CRYPT_TESTS=no \
+    -DWOLFSSL_CURVE25519=yes -DWOLFSSL_OPENSSLEXTRA=yes \
     "$@" "-DCMAKE_INSTALL_PREFIX=$prefix"
 cmake --build "$work" --parallel "$jobs"
 DESTDIR= cmake --install "$work"

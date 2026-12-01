@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -10,6 +11,7 @@ struct Case {
 };
 
 inline constexpr std::string_view cad = "ping", sad1 = "hello", sad2 = "pong";
+inline constexpr std::uint16_t benchmark_server_port = 4433;
 
 constexpr char scenario_id(std::string_view label) noexcept {
   return label.size() == 2 && label.front() == 'S' &&

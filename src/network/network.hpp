@@ -22,6 +22,7 @@ public:
 
   // Call only in a child before executing a role.
   void enter(bool server) const;
+  bool probes_observed() const noexcept;
   WindowStart begin_samples();
   WindowVerdict finish_samples();
 
