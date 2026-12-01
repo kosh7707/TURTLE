@@ -98,3 +98,20 @@ The exchange column continues from `SF`, using the client flight for the chosen 
 **Timing vs. task success.** A bridge that cannot send a server-first greeting must report S2/S4 as unsupported. A bridge can also complete S2 without identifying the socket read that delivered the end of the `CF` record. In that case TURTLE leaves the server interval blank rather than timing the greeting write or TLS accept return. For every task, both roles must still finish the authenticated handshake and verify the required exchange, even if the timer stopped earlier.
 
 [Port a TLS implementation and read the measurements](docs/submission.md) · [Choose a library example](docs/examples/submissions/README.md) · [Use the helper tools](tools/README.md) · `./bench.sh --help`
+
+## Build and navigate the framework
+
+To check the framework build without selecting a TLS implementation, run this from the source root:
+
+```sh
+work=$(mktemp -d)
+cmake -S . -B "$work/framework" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$work/framework"
+```
+
+This compiles the controller and the role objects. It does not link TLS roles or run a benchmark; use `./bench.sh` for that.
+
+- [Controller](src/controller/main.cpp): runs cases, supervises the two processes and publishes results from [verified evidence](src/controller/assessment.hpp).
+- [Scenario definitions](src/benchmark/scenario.hpp) and [role execution](src/role/trial.hpp): define the tasks and drive the TLS and application operations.
+- [Measurement](src/measure/): captures wall time, CPU cycles and encrypted transport calls. The [role publisher](src/role/publication.hpp) writes the evidence.
+- [Network](src/network/network.cpp): sets up the private veth path and checks applied impairments and sample-window counters.

@@ -175,7 +175,7 @@ cmake -S "$root" -B "$fw" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build "$fw" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}" --target turtle-submission-roles turtle-submission-job
 "$root/tools/build-implementation.sh" "$root" "$fw" "$out/build" "$@"
 if [ -n "$build_only" ]; then
-    printf 'Build only: %s/build/bin/{client,server}; no connections were started.\n' "$out"
+    printf 'Build only: %s/build/bin/{client,server}; no connections were started.\nBuild directory for --run-from: %s\n' "$out" "$out"
     exit 0
 fi
 lock_build "$out/build"

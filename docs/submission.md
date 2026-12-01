@@ -16,23 +16,27 @@ Use `-IPATH`, `-DNAME`, `-UNAME`, or `-pthread` for public compiler flags. The `
 
 | What happened | What to check or do next |
 |---|---|
-| `./bench.sh --build-only --out JOB` succeeded | Find both executables in `JOB/build/bin/`. Check the two `.map` files and `link-evidence.txt` in `JOB/build/` to see what was linked. No TLS connection has run yet. |
+| `./bench.sh --build-only --out JOB` succeeded | Find both executables in `JOB/build/bin/`. Check the two `.map` files and `link-evidence.txt` in `JOB/build/` to see what was linked. No TLS connection has run yet. Pass the outer `JOB` (the directory printed on the `Results:` line), not `JOB/build/` or `JOB/build/bin/`, to `--run-from`. |
 | The native build failed | Read `JOB/build/native.log` and `JOB/build/native.exit`. Fix the source, arguments, or recipe and build in a new job directory. |
 | No compatible link plan was established, or several distinct plans work | Check `JOB/build/link.*/candidates.tsv` and the linker logs in the same directory. TURTLE will not substitute a system library with the same name or guess which module you want. |
 | You want to select an installed candidate | Run `./bench.sh --build-only --resume JOB --use MODULE`, passing the same native arguments after `--` as in the original build. Use the private pkg-config module name. Resume requires the same submission, recorded build environment, and installed files; otherwise start a new job. |
 
 ## Porting
 
-Provide the [seven functions declared in implementation.hpp](../src/include/turtle/implementation.hpp). TURTLE opens the sockets, chooses the task, drives the exchange and records the measurements. Your bridge calls the library's native TLS operations on the socket it receives.
+Provide the [seven functions declared in implementation.hpp](../src/include/turtle/implementation.hpp). The framework uses C++20 and compiles the submitted `implementation.cpp` as C++17. TURTLE opens the sockets, chooses the task, drives the exchange and records the measurements. Your bridge calls the library's native TLS operations on the blocking socket it receives.
 
 | Bridge function | Responsibility |
 |---|---|
 | `turtle_tls_setup` / `turtle_tls_free` | Create and release a fresh TLS 1.3 session for the borrowed, connected socket. Apply the role, certificate, peer name and trust policy. Disable resumption and client 0-RTT. Do not close the socket or start TLS I/O in setup or hook installation. TURTLE checks both sockets for pre-start payload before releasing the roles. |
-| `turtle_tls_connect` / `turtle_tls_accept` | Report success only after the local handshake and required authentication succeed. If a greeting is requested, the server writes it **after its own Finished and without waiting for the client's Finished**, then finishes the handshake. Return `TURTLE_TLS_UNSUPPORTED` if the library cannot do this. An S2 client must be able to drive TLS through an ordinary read. |
-| `turtle_app_send` / `turtle_app_recv` | Return the number of bytes actually accepted or read. Short transfers are valid; return zero for EOF on a read, negative for failure. TURTLE checks lengths, repeats short operations and verifies the plaintext. |
-| `turtle_tls_set_hooks` | On the measured side, attach the supplied hooks to the library's encrypted I/O; detach on null. Mark coverage on attach and detach. For each native transfer, call `transfer_begin` with the requested size and `transfer_end` with the **actual signed result** on the same connection thread. |
+| `turtle_tls_connect` / `turtle_tls_accept` | Report success only after the local handshake and required authentication succeed. If a greeting is requested, the server writes it **after its own Finished and without waiting for the client's Finished**, then finishes the handshake. Return `TURTLE_TLS_UNSUPPORTED` if the library cannot do this. |
+| `turtle_app_send` / `turtle_app_recv` | Return the number of bytes actually accepted or read. TURTLE repeats positive short transfers and verifies the plaintext. Return zero for EOF on a read, negative for failure. For S2, the client's first call that drives TLS is `turtle_app_recv`; the bridge can advance the handshake inside that call. |
+| `turtle_tls_set_hooks` | On the measured side, attach the supplied hooks to the library's encrypted I/O; detach on null. Start coverage before a successful attach returns and keep it active until detach, unless you must mark it incomplete. Pair each native transfer's requested size (`transfer_begin`) with its **actual signed result** (`transfer_end`). |
 
-Use the callbacks in the supplied connection config to report the library's **actual** session facts (`report_session`; unknown fields are `-1`) and bytes accepted in a server-first write (`greeting_written`). The runner records ordinary application calls itself. See the [OpenSSL bridge](examples/submissions/openssl/implementation.cpp). Choose TLS groups and suites in the bridge; use arguments after `--` for native build options, not run options.
+These calls are synchronous. If the native API signals that it needs another read or write, handle that readiness and retry inside the bridge. A retry indication returned to TURTLE is not a positive short transfer.
+
+Use the supplied callbacks on the thread making the bridge call. Call `report_session` once per fresh session, after successful local handshake and required authentication, even if an S2 read drove the handshake. Do not report again during later application I/O or cleanup. For TURTLE to verify the task, both roles must confirm TLS 1.3, no resumption and no early data. The client and an mTLS server must also confirm that the peer certificate was present and verified. Use `-1` for an unknown field; unknown required facts leave the task unproved. Use `greeting_written` for native server-first writes. TURTLE records other application calls automatically.
+
+See the [OpenSSL bridge](examples/submissions/openssl/implementation.cpp). Choose TLS groups and suites in the bridge; use arguments after `--` for native build options, not run options.
 
 For a measured S2 server, the hooks can also supply `client_finished_record`. If the library can identify the protected record that completes the verified client Finished, report its exclusive end offset from the start of the inbound TLS byte stream. Report it once, after the corresponding transport return and before a successful `turtle_tls_accept` return. The pinned OpenSSL example uses this optional hook. Leave it unused if the library cannot identify the record reliably.
 
@@ -42,7 +46,7 @@ Build once, then use `./bench.sh --run-from JOB --out NEW_RUN` for each experime
 
 `--timeout-ms N` sets one time budget per warm-up or sample (integer from 1 to 2,147,483,647 ms; default 65,000 ms). The monotonic deadline runs from the controller dispatching the attempt until both roles report completion, including TCP connection, TLS setup, handshake, application work and the role evidence handoff. Progress does not reset it. Certificate generation, role startup and network probes/queue readback have separate limits; the deadline does not change the measured TLS interval below. Pick a timeout before the experiment, allow for TCP retransmissions, and keep it fixed across conditions whose success rates or timings you compare.
 
-If the deadline expires before both roles finish, TURTLE records a timeout without a wall time or cycle count. It stops that case without retrying or creating rows for unstarted attempts. A timeout is not a TLS error. If either role reports a native error first, that error is retained even if the other role never replies. A failure before the handshake starts stops the pair. After release, the pair can be reused only if both roles finish; on error the controller waits at most three seconds for the peer, never past the original deadline.
+If neither a completed attempt nor a verified native error is available at the deadline, TURTLE records a timeout without a wall time or cycle count. It stops that case without retrying or creating rows for unstarted attempts. A timeout is not a TLS error. A verified native error is retained even if the other role never replies. A failure before the handshake starts stops the pair. After release, the pair can be reused only if both roles finish; once a native error is verified, the controller waits at most three seconds for the peer, never past the original deadline.
 
 Timing is publishable only after both roles complete the authenticated handshake, verify the required app exchange and supply the timing evidence below. Jobs linked before this option still replay with their original fixed timeouts if the option is omitted. Link a fresh job to use it.
 
@@ -53,6 +57,8 @@ For `--credentials DIR`, provide `ca.crt`, `server.crt` and `server.key`, plus `
 ## Scenarios and timing boundaries
 
 See [Task flows and timing](../README.md#task-flows-and-timing) for the five exchanges and their client and server endpoints. Wall time includes time waiting for the network; CPU cycles count user-space execution on the local connection thread. The two hardware counter reads bracket the wall timestamps; they are not simultaneous and can include a small amount of boundary overhead. Multiplexed counts are not scaled into estimates. The other role executes and validates the exchange without a timer, counters or transport hooks.
+
+A separate thread serializes and writes evidence after the measured interval. Collecting timestamps and transport observations still costs work on the connection thread. The role waits for its evidence to be written before reporting completion, so logging still contributes to the attempt deadline.
 
 In S2 server measurements, TURTLE matches the reported offset to a record boundary and uses the timestamp of the matching local read return, not the callback time, handshake return, or packet arrival time. Missing or ambiguous evidence leaves the interval blank even when the exchange succeeds. A verified wall time does not require a cycle count.
 

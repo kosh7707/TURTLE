@@ -3,9 +3,11 @@
 #include <csignal>
 #include <filesystem>
 #include <memory>
-#include <string>
 
 namespace turtle::submission {
+
+enum class WindowStart { opened, not_opened };
+enum class WindowVerdict { verified, unverified };
 
 class Network {
 public:
@@ -20,10 +22,8 @@ public:
 
   // Call only in a child before executing a role.
   void enter(bool server) const;
-  void begin_samples();
-  void finish_samples();
-  const std::string &sample_counter_status() const;
-  bool probes_valid() const;
+  WindowStart begin_samples();
+  WindowVerdict finish_samples();
 
 private:
   struct State;

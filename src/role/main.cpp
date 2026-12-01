@@ -1,0 +1,349 @@
+#include "platform/fd.hpp"
+#include "protocol/control.hpp"
+#include "role/publication.hpp"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <charconv>
+#include <csignal>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <fcntl.h>
+#include <linux/tcp.h>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <utility>
+
+namespace {
+namespace fs = std::filesystem;
+using namespace turtle::submission;
+constexpr bool server = TURTLE_SUBMISSION_SERVER == 1;
+constexpr const char *role = server ? "server" : "client";
+
+void require(bool ok, const char *what) {
+  if (!ok)
+    throw std::runtime_error(what);
+}
+
+Fd tcp_socket() {
+  Fd fd(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  if (fd.get() < 0)
+    io_failure("tcp_socket");
+  return fd;
+}
+
+sockaddr_in address(const char *host, string_view port) {
+  sockaddr_in a{};
+  unsigned number = 0;
+  const auto end = port.data() + port.size();
+  const auto parsed = std::from_chars(port.data(), end, number);
+  require(parsed.ec == std::errc{} && parsed.ptr == end && number &&
+              number <= 65535,
+          "invalid port");
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<unsigned short>(number));
+  require(inet_pton(AF_INET, host, &a.sin_addr) == 1, "invalid IPv4 address");
+  return a;
+}
+
+// The controller bounds the entire attempt, including blocked TCP or TLS calls.
+// A second, per-syscall timer would cut off a longer selected budget early.
+Fd listener(const sockaddr_in &a) {
+  auto fd = tcp_socket();
+  int enabled = 1;
+  if (setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof enabled) != 0)
+    io_failure("tcp_set_reuseaddr");
+  if (bind(fd.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a) != 0 ||
+      listen(fd.get(), 1) != 0)
+    io_failure("tcp_listen");
+  return fd;
+}
+
+Fd connect_socket(const sockaddr_in &a, int listening_fd) {
+  if constexpr (server) {
+    int fd;
+    do {
+      fd = accept4(listening_fd, nullptr, nullptr, SOCK_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0)
+      io_failure("tcp_accept");
+    return Fd(fd);
+  } else {
+    auto fd = tcp_socket();
+    if (connect(fd.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a) != 0)
+      io_failure("tcp_connect");
+    return fd;
+  }
+}
+
+int configure_tcp(int fd, int requested) {
+  if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &requested,
+                 sizeof requested) != 0)
+    io_failure("tcp_set_nodelay");
+  int effective = -1;
+  socklen_t length = sizeof effective;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &effective, &length) != 0 ||
+      length != sizeof effective || effective != requested)
+    throw Outcome{AttemptStatus::failed, "tcp_verify_nodelay"};
+  return effective;
+}
+
+// TCP preparation is outside the timer. A bridge must not use the connected
+// descriptor to move TLS work into setup or hook installation. Inspect both
+// roles before either is allowed to enter its first timed TLS operation.
+void check_unused_transport(int fd) {
+  tcp_info info{};
+  socklen_t size = sizeof info;
+  int pending = -1;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) != 0 ||
+      size < offsetof(tcp_info, tcpi_data_segs_out) + sizeof info.tcpi_data_segs_out ||
+      ioctl(fd, TIOCOUTQ, &pending) != 0)
+    throw Outcome{AttemptStatus::unavailable, "cannot_verify_clean_transport"};
+  // Linux can count the peer's FIN as one received byte without a data segment.
+  // TCP_CLOSE_WAIT's TCP_INFO value is not named in <linux/tcp.h>.
+  constexpr unsigned tcp_close_wait = 8;
+  const bool fin_only = info.tcpi_state == tcp_close_wait &&
+                        info.tcpi_bytes_received == 1 && !info.tcpi_data_segs_in;
+  if (info.tcpi_data_segs_in || info.tcpi_data_segs_out ||
+      (info.tcpi_bytes_received && !fin_only) || pending)
+    throw Outcome{AttemptStatus::failed, "payload_before_first_tls_call"};
+}
+
+unsigned socket_port(int fd, bool local) {
+  sockaddr_in a{};
+  socklen_t length = sizeof a;
+  auto query = local ? getsockname : getpeername;
+  if (query(fd, reinterpret_cast<sockaddr *>(&a), &length) != 0 ||
+      length != sizeof a || a.sin_family != AF_INET)
+    throw Outcome{AttemptStatus::failed, "tcp_endpoint"};
+  return ntohs(a.sin_port);
+}
+
+void response(ControlReply reply) {
+  std::string line(name(reply));
+  line += '\n';
+  std::string_view pending(line);
+  while (!pending.empty()) {
+    const auto n = send(role_control_fd, pending.data(), pending.size(), MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR)
+      continue;
+    require(n > 0, "controller output closed");
+    pending.remove_prefix(static_cast<size_t>(n));
+  }
+}
+
+std::string command() {
+  std::string line;
+  for (;;) {
+    char c;
+    const auto n = read(role_control_fd, &c, 1);
+    if (n < 0 && errno == EINTR) continue;
+    if (n == 0 && line.empty()) return "QUIT";
+    require(n == 1 && line.size() < 80, "invalid controller command");
+    if (c == '\n') return line;
+    line += c;
+  }
+}
+
+// The supplied table and callback context outlive both this guard and TLS.
+class TransportBinding {
+  turtle_tls *tls_;
+  TransportTrace *trace_ = nullptr;
+
+public:
+  explicit TransportBinding(turtle_tls *tls) noexcept : tls_(tls) {}
+  TransportBinding(const TransportBinding &) = delete;
+  ~TransportBinding() { detach(); }
+
+  void attach(TransportTrace *trace, const turtle_transport_hooks &hooks) {
+    // Some adapters can retain a valid table before returning an error.
+    trace_ = trace;
+    if (trace_) {
+      const auto status = turtle_tls_set_hooks(tls_, &hooks);
+      if (status != TURTLE_TLS_OK)
+        throw Outcome{status == TURTLE_TLS_UNSUPPORTED ? AttemptStatus::unsupported
+                                                       : AttemptStatus::failed,
+                      "transport_hook_install"};
+      trace_->attached();
+    }
+  }
+
+  void detach() noexcept {
+    if (auto *trace = std::exchange(trace_, nullptr)) {
+      trace->detaching();
+      trace->detached(turtle_tls_set_hooks(tls_, nullptr) == TURTLE_TLS_OK);
+    }
+  }
+};
+
+ControlReply terminal_reply(const Outcome &outcome, const EvidenceWriter::Report &report) {
+  using enum ControlReply;
+  if (!outcome.passed())
+    return native_error;
+  if (report.final == Publication::task_unavailable)
+    return task_evidence_error;
+  if (!report.maps_written || report.final != Publication::complete)
+    return metrics_error;
+  return done;
+}
+
+struct NativeAttempt {
+  SocketEvidence socket;
+  Outcome outcome;
+  bool keep_running = true;
+};
+
+struct Role {
+  sockaddr_in target;
+  fs::path output;
+  bool measured;
+  char scenario;
+  bool mutual;
+  std::string ca, cert, key;
+  int nodelay;
+  std::optional<Fd> listening;
+
+  NativeAttempt execute_tls(Trial<server> &trial, TransportTrace *trace,
+                            bool collect_receipt, const EvidenceFiles &files,
+                            EvidenceWriter &writer) const {
+    const turtle_tls_config cfg{server ? TURTLE_SERVER : TURTLE_CLIENT,
+                                mutual ? TURTLE_MUTUAL_AUTH : TURTLE_SERVER_AUTH,
+                                ca.c_str(), cert.empty() ? nullptr : cert.c_str(),
+                                key.empty() ? nullptr : key.c_str(),
+                                server ? (mutual ? "client.turtle.test" : nullptr)
+                                       : "localhost",
+                                &trial, Trial<server>::report_session,
+                                server ? Trial<server>::greeting_written : nullptr};
+    NativeAttempt result;
+    try {
+      auto fd = connect_socket(target, listening ? listening->get() : -1);
+      result.socket.tcp_nodelay = configure_tcp(fd.get(), nodelay);
+      result.socket.local_port = socket_port(fd.get(), true);
+      result.socket.remote_port = socket_port(fd.get(), false);
+      const auto hooks = trace ? trace->hooks() : turtle_transport_hooks{};
+      errno = 0;
+      std::unique_ptr<turtle_tls, decltype(&turtle_tls_free)> tls(
+          turtle_tls_setup(&cfg, fd.get()), turtle_tls_free);
+      if (!tls)
+        io_failure("tls_setup");
+
+      TransportBinding binding(tls.get());
+      binding.attach(trace, hooks);
+      check_unused_transport(fd.get());
+      response(ControlReply::armed);
+      const auto go = command();
+      try {
+        if (go == "GO")
+          trial.run(tls.get(), collect_receipt ? trace : nullptr);
+        else if (go == "ABORT" || go == "QUIT") {
+          result.keep_running = go != "QUIT";
+          result.outcome = {AttemptStatus::aborted, "controller_abort"};
+        } else
+          throw Outcome{AttemptStatus::failed, "controller_command"};
+      } catch (const Outcome &e) {
+        result.outcome = e;
+      }
+      binding.detach();
+      // Close the data path before evidence; the writer can finish maps while
+      // a native handle is being freed.
+      shutdown(fd.get(), SHUT_RDWR);
+      try {
+        writer.submit_maps(files, capture_maps());
+      } catch (const std::exception &e) {
+        files.report(".maps", e.what());
+      }
+    } catch (const Outcome &e) {
+      result.outcome = e;
+    }
+    return result;
+  }
+
+  bool attempt(const std::string &id, EvidenceWriter &writer,
+               TransportTrace::Storage &next_trace) const {
+    const EvidenceFiles files{(output / (id + "." + role)).string(), id, role};
+    const auto boundary = endpoint(scenario, server);
+    Interval interval(measured, boundary);
+    Trial<server> trial(scenario, mutual, interval);
+    const bool collect_receipt = measured && boundary == Endpoint::cf_transport_receive;
+    std::optional<TransportTrace> trace;
+    if (measured)
+      trace.emplace(collect_receipt ? &interval : nullptr, std::move(next_trace));
+    auto native = execute_tls(trial, trace ? &*trace : nullptr, collect_receipt, files, writer);
+    native.outcome = trial.final_outcome(native.outcome);
+    if (collect_receipt && native.outcome.passed() && trial.receipt_session_proved())
+      trace->prove_client_finished();
+    try {
+      writer.submit_final(files, {
+          trial.evidence(), interval.evidence(),
+          trace ? std::optional(std::move(*trace).take_evidence()) : std::nullopt,
+          native.outcome, native.socket});
+    } catch (const std::exception &e) {
+      files.report("final batch", e.what());
+    }
+    auto report = writer.finish();
+    next_trace = std::move(report.trace);
+    response(terminal_reply(native.outcome, report));
+    return native.keep_running;
+  }
+};
+
+int run(int argc, char **argv) {
+  require(fcntl(role_control_fd, F_SETFD, FD_CLOEXEC) == 0, "missing controller channel");
+  require(argc == 8, "expected HOST PORT CASE_DIR measured|peer SCENARIO AUTH CREDENTIAL_DIR");
+  const auto *setting = std::getenv("TURTLE_TCP_NODELAY");
+  const string_view policy = setting ? setting : "on";
+  require(policy == "on" || policy == "off", "invalid TCP_NODELAY setting");
+  const string_view mode = argv[4], scenario = argv[5], auth = argv[6];
+  require(mode == "measured" || mode == "peer", "invalid measurement mode");
+  const char task = scenario_id(scenario);
+  require(task != '\0', "invalid scenario");
+  require(auth == "server" || auth == "mtls", "invalid authentication mode");
+  require(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR, "signal setup");
+  const fs::path credentials(argv[7]);
+  const auto leaf = [&](const char *suffix) {
+    return (credentials / (std::string(role) + suffix)).string();
+  };
+  const bool mutual = auth == "mtls";
+  Role runner{address(argv[1], argv[2]), argv[3], mode == "measured", task,
+              mutual, (credentials / "ca.crt").string(),
+              server || mutual ? leaf(".crt") : "", server || mutual ? leaf(".key") : "",
+              policy == "on", std::nullopt};
+  require(fs::is_directory(runner.output), "invalid evidence directory");
+  if constexpr (server)
+    runner.listening.emplace(listener(runner.target));
+  TransportTrace::Storage next_trace;
+  EvidenceWriter writer; // Joins before destroying the returned-storage slot.
+  response(ControlReply::ready);
+  for (auto line = command(); line != "QUIT"; line = command()) {
+    const auto id = string_view(line).substr(std::min<size_t>(4, line.size()));
+    require(line.starts_with("RUN ") && !id.empty() && id.size() <= 64 &&
+                id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") ==
+                    string_view::npos,
+            "invalid RUN command");
+    if (!runner.attempt(std::string(id), writer, next_trace))
+      break;
+  }
+  return 0;
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    return run(argc, argv);
+  } catch (const Outcome &e) {
+    std::fprintf(stderr, "%s: %s (%s)\n", role, turtle::submission::name(e.status), e.reason);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "%s: %s\n", role, e.what());
+  }
+  return 1;
+}

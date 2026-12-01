@@ -1,6 +1,7 @@
 #pragma once
-#include "submission/network.hpp"
-#include "submission/control_fd.hpp"
+#include "network/network.hpp"
+#include "platform/fd.hpp"
+#include "protocol/control.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -30,18 +31,6 @@ inline void check_stop() { if (interrupted) throw std::runtime_error("run interr
 inline void syscheck(bool ok, const char *what) {
   if (!ok) throw std::runtime_error(std::string(what) + ": " + std::strerror(errno));
 }
-class Fd {
-  int n_;
-public:
-  explicit Fd(int n = -1) : n_(n) {}
-  ~Fd() { if (n_ >= 0) close(n_); }
-  Fd(Fd &&other) noexcept : n_(std::exchange(other.n_, -1)) {}
-  Fd &operator=(Fd &&other) noexcept {
-    if (n_ >= 0) close(n_);
-    n_ = std::exchange(other.n_, -1); return *this;
-  }
-  int get() const { return n_; }
-};
 inline std::array<Fd,2> control_socket() {
   int fds[2];
   syscheck(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0, "control socketpair");
@@ -180,9 +169,10 @@ public:
       if (unreadable) std::rethrow_exception(unreadable);
     }
   }
-  void expect(const std::string &word, Clock::time_point until) {
+  void expect(ControlReply reply, Clock::time_point until) {
     Pending self{this,nullptr};
-    if (next_reply(self,until).second != word) throw std::runtime_error("expected role response: " + word);
+    if (parse_reply(next_reply(self,until).second) != reply)
+      throw std::runtime_error("expected role response: " + std::string(name(reply)));
   }
   void finish() {
     auto until = shutdown_deadline();

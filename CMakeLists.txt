@@ -32,9 +32,9 @@ if(TURTLE_WITH_PMU STREQUAL "OFF" OR NOT TURTLE_PMU_INTERFACE)
 endif()
 
 foreach(role client server)
-    add_library(turtle-submission-${role} OBJECT src/submission/role.cpp)
+    add_library(turtle-submission-${role} OBJECT src/role/main.cpp)
     target_include_directories(turtle-submission-${role} PRIVATE src/include src)
-    target_compile_options(turtle-submission-${role} PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(turtle-submission-${role} PRIVATE -Wall -Wextra -Wpedantic -pthread)
     target_compile_definitions(turtle-submission-${role} PRIVATE TURTLE_SUBMISSION_SERVER=$<STREQUAL:${role},server>)
 endforeach()
 
@@ -49,7 +49,7 @@ foreach(part client server cycles)
 endforeach()
 add_custom_target(turtle-submission-roles ALL DEPENDS ${submission_objects})
 
-add_executable(turtle-submission-job src/submission/job.cpp src/submission/network.cpp)
+add_executable(turtle-submission-job src/controller/main.cpp src/network/network.cpp)
 target_include_directories(turtle-submission-job PRIVATE src)
 target_compile_options(turtle-submission-job PRIVATE -Wall -Wextra -Wpedantic)
 # The installed basename is part of the sealed-build layout.

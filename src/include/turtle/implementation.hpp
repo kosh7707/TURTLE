@@ -35,7 +35,7 @@ typedef struct {
   const char *key_file;
   const char *server_name;
   void *context;
-  /* Report actual session facts when the local handshake has succeeded. */
+  /* Report actual session facts once, after the local handshake succeeds. */
   void (*report_session)(void *context, const turtle_session_info *info);
   /* Report greeting bytes accepted after sending server Finished and before
    * waiting for client Finished. Call once per positive native write, in order. */
@@ -62,11 +62,13 @@ typedef struct {
   void (*client_finished_record)(void *context, uint64_t end_offset);
 } turtle_transport_hooks;
 
-/* Prepare the session only. Neither setup nor hook installation may send or
- * receive TLS bytes, start a handshake, or report a completed session. */
+/* Prepare the session only. The connected fd is borrowed; do not close it.
+ * Neither setup nor hook installation may send or receive TLS bytes, start
+ * a handshake, or report a completed session. */
 turtle_tls *turtle_tls_setup(const turtle_tls_config *config, int connected_fd);
 void turtle_tls_free(turtle_tls *tls);
-/* NULL detaches. A non-NULL binding missing any required callback (coverage,
+/* NULL detaches. A bound table and its context remain valid through detach and
+ * TLS destruction. A non-NULL binding missing any required callback (coverage,
  * transfer_begin, transfer_end) is unsupported and leaves any existing
  * binding in place. */
 turtle_status turtle_tls_set_hooks(turtle_tls *tls,

@@ -229,7 +229,7 @@ function(consume name record)
     set(plan "")
     foreach(role IN ITEMS client server)
         set(binary "${dir}/${role}")
-        command(rc "${dir}/${role}.link.log" "${compiler}" "${FRAMEWORK}/submission-${role}.o" "${obj}"
+        command(rc "${dir}/${role}.link.log" "${compiler}" -pthread "${FRAMEWORK}/submission-${role}.o" "${obj}"
             -Xlinker -Map -Xlinker "${dir}/${role}.map"
             -Xlinker --as-needed -Xlinker --disable-new-dtags
             -Xlinker -rpath -Xlinker "${rpath_link}" -Xlinker -rpath-link -Xlinker "${rpath_link}"
