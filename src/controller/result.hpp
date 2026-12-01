@@ -1,6 +1,7 @@
 #pragma once
 
 #include "benchmark/scenario.hpp"
+#include "controller/profile.hpp"
 #include "measure/perf.hpp"
 #include "protocol/control.hpp"
 
@@ -72,6 +73,7 @@ struct Result {
   std::optional<Endpoint> event;
   CounterResult pmu;
   std::string reason;
+  ProfileObservation profile;
 };
 
 } // namespace turtle::submission

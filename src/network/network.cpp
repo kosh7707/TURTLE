@@ -1,6 +1,7 @@
 #include "network/network.hpp"
 #include "network/namespace.hpp"
 #include "network/netem.hpp"
+#include "network/probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -47,13 +48,6 @@ const char *name(CounterStatus status) {
   return "";
 }
 
-struct Probe {
-  enum class Status { failed, no_replies, available };
-  double rtt_avg_ms = 0;
-  unsigned replies = 0;
-  Status status = Status::failed;
-};
-
 const char *name(Probe::Status status) {
   switch (status) {
   case Probe::Status::failed: return "probe_failed";
@@ -70,32 +64,7 @@ Probe probe(Stop stop, int ns, const char *remote, double rtt_ms, std::ostream &
                                    std::to_string(wait + 2), remote},
                               std::chrono::seconds(wait + 4));
   log << "ping " << remote << " (exit " << result.code << ")\n" << result.output;
-  Probe p;
-  const auto field = result.output.find(" packets transmitted, ");
-  if (field == std::string::npos)
-    return p;
-  std::istringstream counts(result.output.substr(field + std::strlen(" packets transmitted, ")));
-  std::string received;
-  if (!(counts >> p.replies >> received) || received != "received,")
-    return p;
-  if (p.replies == 0 && result.code == 1) {
-    p.status = Probe::Status::no_replies;
-    return p;
-  }
-  const auto timing = result.output.find("min/avg/max/");
-  if (p.replies == 0 || timing == std::string::npos || result.code > 1 || result.code < 0)
-    return p;
-  const auto assignment = result.output.find(" = ", timing);
-  if (assignment == std::string::npos)
-    return p;
-  std::istringstream rtt(result.output.substr(assignment + 3));
-  rtt.imbue(std::locale::classic());
-  double min = 0;
-  char slash = 0;
-  if ((rtt >> min >> slash >> p.rtt_avg_ms) && slash == '/' &&
-      std::isfinite(p.rtt_avg_ms) && p.rtt_avg_ms >= 0)
-    p.status = Probe::Status::available;
-  return p;
+  return parse_probe(result.code, result.output);
 }
 
 } // namespace

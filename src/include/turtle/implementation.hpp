@@ -17,7 +17,7 @@ typedef enum {
   TURTLE_TLS_ERROR
 } turtle_status;
 
-/* Each field is 1 (yes), 0 (no), or -1 (not known). Required authentication
+/* The int fields are 1 (yes), 0 (no), or -1 (not known). Required authentication
  * must succeed before a bridge returns TURTLE_TLS_OK from connect/accept. */
 typedef struct {
   int tls13;
@@ -25,6 +25,9 @@ typedef struct {
   int early_data;
   int peer_cert_present;
   int peer_verified;
+  /* Actual peer CertificateVerify SignatureScheme (IANA); 0 if unobserved
+   * or absent. A configured scheme or a certificate signature is not evidence. */
+  uint16_t peer_signature_scheme;
 } turtle_session_info;
 
 typedef struct {
@@ -40,6 +43,12 @@ typedef struct {
   /* Report greeting bytes accepted after sending server Finished and before
    * waiting for client Finished. Call once per positive native write, in order. */
   void (*greeting_written)(void *context, const unsigned char *bytes, size_t size);
+  /* Requested IANA NamedGroup and CertificateVerify SignatureScheme. Apply
+   * each as a singleton on both roles; never substitute another algorithm. */
+  uint16_t group_id;
+  uint16_t signature_scheme;
+  /* Requested TLS 1.3 CipherSuite (IANA); 0 leaves the choice to the bridge. */
+  uint16_t cipher_suite;
 } turtle_tls_config;
 
 typedef struct {
@@ -64,7 +73,8 @@ typedef struct {
 
 /* Prepare the session only. The connected fd is borrowed; do not close it.
  * Neither setup nor hook installation may send or receive TLS bytes, start
- * a handshake, or report a completed session. */
+ * a handshake, or report a completed session. If the requested profile cannot
+ * be configured, return NULL with errno set to ENOTSUP. */
 turtle_tls *turtle_tls_setup(const turtle_tls_config *config, int connected_fd);
 void turtle_tls_free(turtle_tls *tls);
 /* NULL detaches. A bound table and its context remain valid through detach and

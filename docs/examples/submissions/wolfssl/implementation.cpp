@@ -1,7 +1,9 @@
 #include <turtle/implementation.hpp>
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
+#include <wolfssl/version.h>
 #include <wolfssl/wolfio.h>
+#include <wolfssl/wolfcrypt/asn.h>
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -60,7 +62,82 @@ void turtle_tls_free(turtle_tls *tls) {
     delete tls;
 }
 
-static bool setup(turtle_tls *tls, const turtle_tls_config *config) {
+static bool configure_profile(WOLFSSL *session, const turtle_tls_config *config) {
+#if defined(OPENSSL_EXTRA) && defined(HAVE_SUPPORTED_CURVES) && !defined(WOLFSSL_DUAL_ALG_CERTS)
+    const char *signature = nullptr;
+    switch (config->signature_scheme) {
+#ifndef HAVE_ECC_BRAINPOOL
+    case 0x0403: signature = "ECDSA+SHA256"; break;
+    case 0x0503: signature = "ECDSA+SHA384"; break;
+    case 0x0603: signature = "ECDSA+SHA512"; break;
+#endif
+    case 0x0807: signature = "ED25519"; break;
+    case 0x0808: signature = "ED448"; break;
+    default: return false;
+    }
+    const char *cipher = nullptr;
+    switch (config->cipher_suite) {
+    case 0: break;
+    case 0x1301: cipher = "TLS13-AES128-GCM-SHA256"; break;
+    case 0x1302: cipher = "TLS13-AES256-GCM-SHA384"; break;
+    case 0x1303: cipher = "TLS13-CHACHA20-POLY1305-SHA256"; break;
+    case 0x1304: cipher = "TLS13-AES128-CCM-SHA256"; break;
+    case 0x1305: cipher = "TLS13-AES128-CCM-8-SHA256"; break;
+    default: return false;
+    }
+    int group = config->group_id;
+    // set_groups lets wolfSSL generate the first share during the measured handshake.
+    return (cipher == nullptr || wolfSSL_set_cipher_list(session, cipher) == WOLFSSL_SUCCESS) &&
+           wolfSSL_set_groups(session, &group, 1) == WOLFSSL_SUCCESS &&
+           wolfSSL_set1_sigalgs_list(session, signature) == WOLFSSL_SUCCESS;
+#else
+    (void)session;
+    (void)config;
+    return false;
+#endif
+}
+
+static uint16_t peer_signature_scheme(WOLFSSL *session, int &peer_cert_present) {
+#ifdef OPENSSL_EXTRA
+    int type = 0, hash = 0;
+    if (wolfSSL_get_peer_signature_type_nid(session, &type) != WOLFSSL_SUCCESS)
+        return 0;
+    if (type == WC_NID_undef) {
+#if LIBWOLFSSL_VERSION_HEX == 0x05009004
+        // In 5.9.4, a fresh TLS 1.3 handshake starts with an anonymous
+        // peer signature type and cannot finish with a cert but no CertVerify.
+        peer_cert_present = 0;
+#endif
+        return 0;
+    }
+    peer_cert_present = 1;
+    if (wolfSSL_get_peer_signature_nid(session, &hash) != WOLFSSL_SUCCESS)
+        return 0;
+#ifdef HAVE_ED25519
+    if (type == WC_NID_ED25519)
+        return 0x0807;
+#endif
+#ifdef HAVE_ED448
+    if (type == WC_NID_ED448)
+        return 0x0808;
+#endif
+#ifndef HAVE_ECC_BRAINPOOL
+    // The native getters conflate NIST and Brainpool ECDSA when both are built in.
+    if (type == WC_NID_X9_62_id_ecPublicKey)
+        switch (hash) {
+        case WC_NID_sha256: return 0x0403;
+        case WC_NID_sha384: return 0x0503;
+        case WC_NID_sha512: return 0x0603;
+        }
+#endif
+#else
+    (void)session;
+    (void)peer_cert_present;
+#endif
+    return 0;
+}
+
+static int setup(turtle_tls *tls, const turtle_tls_config *config) {
     const bool server = config->role == TURTLE_SERVER;
     const bool verify_peer = !server || config->auth == TURTLE_MUTUAL_AUTH;
     tls->verifies_peer = verify_peer;
@@ -68,25 +145,28 @@ static bool setup(turtle_tls *tls, const turtle_tls_config *config) {
     tls->report_session = config->report_session;
     tls->context = wolfSSL_CTX_new(server ? wolfTLSv1_3_server_method() : wolfTLSv1_3_client_method());
     if (!tls->context)
-        return false;
+        return EINVAL;
     if ((server || config->auth == TURTLE_MUTUAL_AUTH) &&
         (!config->cert_file || !config->key_file ||
          wolfSSL_CTX_use_certificate_chain_file(tls->context, config->cert_file) != WOLFSSL_SUCCESS ||
          wolfSSL_CTX_use_PrivateKey_file(tls->context, config->key_file, WOLFSSL_FILETYPE_PEM) != WOLFSSL_SUCCESS))
-        return false;
+        return EINVAL;
     if (verify_peer &&
         (!config->ca_file || !config->server_name || !*config->server_name ||
          wolfSSL_CTX_load_verify_locations(tls->context, config->ca_file, nullptr) != WOLFSSL_SUCCESS))
-        return false;
+        return EINVAL;
     wolfSSL_CTX_set_verify(tls->context, verify_peer ? WOLFSSL_VERIFY_PEER |
                            (server ? WOLFSSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0) : WOLFSSL_VERIFY_NONE, nullptr);
     tls->session = wolfSSL_new(tls->context);
     if (!tls->session ||
         wolfSSL_set_fd(tls->session, tls->fd) != WOLFSSL_SUCCESS ||
         (server && wolfSSL_no_ticket_TLSv13(tls->session) != 0))
-        return false;
-    return !verify_peer ||
-           wolfSSL_check_domain_name(tls->session, config->server_name) == WOLFSSL_SUCCESS;
+        return EINVAL;
+    if (!configure_profile(tls->session, config))
+        return ENOTSUP;
+    if (verify_peer && wolfSSL_check_domain_name(tls->session, config->server_name) != WOLFSSL_SUCCESS)
+        return EINVAL;
+    return 0;
 }
 
 struct Library {
@@ -98,6 +178,8 @@ struct Library {
 };
 
 turtle_tls *turtle_tls_setup(const turtle_tls_config *config, int connected_fd) {
+    if (!config || connected_fd < 0)
+        return nullptr;
     static const Library library;
     auto *tls = new (std::nothrow) turtle_tls{};
     if (!tls)
@@ -107,9 +189,11 @@ turtle_tls *turtle_tls_setup(const turtle_tls_config *config, int connected_fd) 
         return nullptr;
     }
     tls->fd = connected_fd;
-    if (setup(tls, config))
+    const int error = setup(tls, config);
+    if (!error)
         return tls;
     turtle_tls_free(tls);
+    errno = error;
     return nullptr;
 }
 
@@ -148,12 +232,11 @@ static turtle_status finish(turtle_tls *tls, int result) {
     if (!v13 || resumed || early_data)
         return TURTLE_TLS_ERROR;
     if (tls->report_session) {
-        // This build need not retain the peer certificate. On a fresh
-        // handshake, strict native verification rejects missing/invalid
-        // peer certificates before the success return. In the unchecked
-        // role we make no claim about certificate presence.
-        const turtle_session_info facts{v13, resumed, early_data,
-                                       tls->verifies_peer ? 1 : -1, tls->verifies_peer};
+        // Successful strict verification also proves presence without retention.
+        int peer_cert_present = tls->verifies_peer ? 1 : -1;
+        const auto signature = peer_signature_scheme(tls->session, peer_cert_present);
+        const turtle_session_info facts{v13, resumed, early_data, peer_cert_present,
+                                        tls->verifies_peer, signature};
         tls->report_session(tls->report_context, &facts);
     }
     tls->reported = true;

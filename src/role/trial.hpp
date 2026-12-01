@@ -289,7 +289,7 @@ public:
 
   TrialEvidence evidence() const noexcept {
     return {app_,
-            session_.value_or(turtle_session_info{-1, -1, -1, -1, -1}),
+            session_.value_or(turtle_session_info{-1, -1, -1, -1, -1, 0}),
             greeting_accepted_ == sad1.size() && !invalid_report_};
   }
 };

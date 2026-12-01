@@ -1,5 +1,6 @@
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <new>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -26,11 +27,75 @@ struct turtle_tls {
   decltype(turtle_tls_config::report_session) report_session;
   decltype(turtle_tls_config::greeting_written) greeting_written;
   incoming_records incoming;
+#ifndef SSL_get0_peer_signature_name
+  uint16_t peer_signature_scheme;
+#endif
   bool started;
   bool reported;
 };
 
 static bool present(const char *s) { return s && *s; }
+
+static const char *group_name(uint16_t id) {
+  switch (id) {
+  case 23: return "P-256";
+  case 24: return "P-384";
+  case 25: return "P-521";
+  case 29: return "X25519";
+  case 30: return "X448";
+  case 512: return "MLKEM512";
+  case 513: return "MLKEM768";
+  case 514: return "MLKEM1024";
+  case 4587: return "SecP256r1MLKEM768";
+  case 4588: return "X25519MLKEM768";
+  case 4589: return "SecP384r1MLKEM1024";
+  default: return nullptr;
+  }
+}
+
+static constexpr struct {
+  uint16_t code;
+  const char *name;
+} signatures[] = {
+    {0x0403, "ecdsa_secp256r1_sha256"}, {0x0503, "ecdsa_secp384r1_sha384"},
+    {0x0603, "ecdsa_secp521r1_sha512"}, {0x0804, "rsa_pss_rsae_sha256"},
+    {0x0805, "rsa_pss_rsae_sha384"},   {0x0806, "rsa_pss_rsae_sha512"},
+    {0x0807, "ed25519"},              {0x0808, "ed448"},
+    {0x0809, "rsa_pss_pss_sha256"},    {0x080a, "rsa_pss_pss_sha384"},
+    {0x080b, "rsa_pss_pss_sha512"},    {0x0904, "mldsa44"},
+    {0x0905, "mldsa65"},              {0x0906, "mldsa87"},
+};
+
+static const char *signature_name(uint16_t id) {
+  for (auto scheme : signatures)
+    if (scheme.code == id)
+      return scheme.name;
+  return nullptr;
+}
+
+static const char *cipher_name(uint16_t id) {
+  switch (id) {
+  case 0x1301: return "TLS_AES_128_GCM_SHA256";
+  case 0x1302: return "TLS_AES_256_GCM_SHA384";
+  case 0x1303: return "TLS_CHACHA20_POLY1305_SHA256";
+  case 0x1304: return "TLS_AES_128_CCM_SHA256";
+  case 0x1305: return "TLS_AES_128_CCM_8_SHA256";
+  default: return nullptr;
+  }
+}
+
+static uint16_t peer_signature_scheme(turtle_tls *t) {
+#ifdef SSL_get0_peer_signature_name
+  const char *name = nullptr;
+  if (SSL_get0_peer_signature_name(t->ssl, &name) && name)
+    for (auto scheme : signatures)
+      if (std::strcmp(name, scheme.name) == 0)
+        return scheme.code;
+  return 0;
+#else
+  return t->peer_signature_scheme;
+#endif
+}
 
 static bool valid_record(int type, int version, size_t length) {
   switch (type) {
@@ -51,10 +116,17 @@ static void observe_message(int sent, int version, int type, const void *data,
                             size_t n, SSL *ssl, void *arg) {
   if (sent || !arg)
     return;
-  auto &r = static_cast<turtle_tls *>(arg)->incoming;
+  auto *tls = static_cast<turtle_tls *>(arg);
+  auto &r = tls->incoming;
+  const auto *p = static_cast<const unsigned char *>(data);
+#ifndef SSL_get0_peer_signature_name
+  // Older OpenSSL releases have no exact peer signature scheme getter.
+  if (version == TLS1_3_VERSION && type == SSL3_RT_HANDSHAKE && p && n >= 8 &&
+      p[0] == SSL3_MT_CERTIFICATE_VERIFY)
+    tls->peer_signature_scheme = static_cast<uint16_t>((p[4] << 8) | p[5]);
+#endif
   if (!r.active)
     return;
-  const auto *p = static_cast<const unsigned char *>(data);
   if (type == SSL3_RT_HEADER) {
     if (!p || n != SSL3_RT_HEADER_LENGTH || r.received < r.end ||
         r.received - r.end != n ||
@@ -127,7 +199,11 @@ static long observe(BIO *bio, int op, const char *data, size_t size, int, long,
 }
 
 static void stop_observing_messages(turtle_tls *t) {
-  if (t->hooks.client_finished_record) {
+  if (t->hooks.client_finished_record
+#ifndef SSL_get0_peer_signature_name
+      || t->report_session
+#endif
+  ) {
     SSL_set_msg_callback(t->ssl, nullptr);
     SSL_set_msg_callback_arg(t->ssl, nullptr);
   }
@@ -152,10 +228,12 @@ turtle_tls *turtle_tls_setup(const turtle_tls_config *c, int fd) {
   t->report_session = c->report_session;
   t->greeting_written = c->greeting_written;
   const bool server = c->role == TURTLE_SERVER;
-  const bool verify = !server || c->auth == TURTLE_MUTUAL_AUTH;
-  auto fail = [&]() -> turtle_tls * {
+  const bool mutual = c->auth == TURTLE_MUTUAL_AUTH;
+  const bool verify = !server || mutual;
+  auto fail = [&](int error = EINVAL) -> turtle_tls * {
     ERR_print_errors_fp(stderr);
     turtle_tls_free(t);
+    errno = error;
     return nullptr;
   };
   t->ctx = SSL_CTX_new(TLS_method());
@@ -164,7 +242,16 @@ turtle_tls *turtle_tls_setup(const turtle_tls_config *c, int fd) {
       !SSL_CTX_set_num_tickets(t->ctx, 0))
     return fail();
   SSL_CTX_set_session_cache_mode(t->ctx, SSL_SESS_CACHE_OFF);
-  if (server || c->auth == TURTLE_MUTUAL_AUTH) {
+  const char *group = group_name(c->group_id);
+  const char *signature = signature_name(c->signature_scheme);
+  const char *cipher = cipher_name(c->cipher_suite);
+  if (!group || !signature || (!cipher && c->cipher_suite) ||
+      !SSL_CTX_set1_groups_list(t->ctx, group) ||
+      !SSL_CTX_set1_sigalgs_list(t->ctx, signature) ||
+      (mutual && !SSL_CTX_set1_client_sigalgs_list(t->ctx, signature)) ||
+      (cipher && !SSL_CTX_set_ciphersuites(t->ctx, cipher)))
+    return fail(ENOTSUP);
+  if (server || mutual) {
     if (!present(c->cert_file) || !present(c->key_file) ||
         SSL_CTX_use_certificate_chain_file(t->ctx, c->cert_file) != 1 ||
         SSL_CTX_use_PrivateKey_file(t->ctx, c->key_file, SSL_FILETYPE_PEM) !=
@@ -180,6 +267,8 @@ turtle_tls *turtle_tls_setup(const turtle_tls_config *c, int fd) {
                        SSL_VERIFY_PEER |
                            (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0),
                        nullptr);
+  } else {
+    SSL_CTX_set_verify(t->ctx, SSL_VERIFY_NONE, nullptr);
   }
   t->ssl = SSL_new(t->ctx);
   if (!t->ssl || !SSL_set_fd(t->ssl, fd))
@@ -195,6 +284,13 @@ turtle_tls *turtle_tls_setup(const turtle_tls_config *c, int fd) {
       return fail();
     if (!server && !SSL_set_tlsext_host_name(t->ssl, c->server_name))
       return fail();
+#ifndef SSL_get0_peer_signature_name
+    if (t->report_session) {
+      if (!SSL_set_msg_callback_arg(t->ssl, t))
+        return fail();
+      SSL_set_msg_callback(t->ssl, observe_message);
+    }
+#endif
   }
   return t;
 }
@@ -208,7 +304,11 @@ turtle_status turtle_tls_set_hooks(turtle_tls *t,
     return TURTLE_TLS_UNSUPPORTED;
   if (t->hooks.coverage)
     t->hooks.coverage(t->hooks.context, 0);
+#ifdef SSL_get0_peer_signature_name
   stop_observing_messages(t);
+#else
+  t->incoming = {};
+#endif
   t->hooks = h ? *h : turtle_transport_hooks{};
   BIO_set_callback_arg(bio, h ? reinterpret_cast<char *>(t) : nullptr);
   BIO_set_callback_ex(bio, h ? observe : nullptr);
@@ -280,7 +380,8 @@ static turtle_status finish(turtle_tls *tls) {
   if (finished_end)
     tls->hooks.client_finished_record(tls->hooks.context, finished_end);
   if (tls->report_session) {
-    const turtle_session_info facts{1, resumed, early, peer_cert, verified};
+    const turtle_session_info facts{1, resumed, early, peer_cert, verified,
+                                    verified ? peer_signature_scheme(tls) : uint16_t{0}};
     tls->report_session(tls->context, &facts);
   }
   return TURTLE_TLS_OK;

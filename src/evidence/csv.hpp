@@ -23,7 +23,8 @@ using Record = std::map<std::string, std::string>;
 inline constexpr char role_receipt_header[] =
     "status,reason,pid,tcp_nodelay,local_port,remote_port,wall_ns,wall_status,start_ns,"
     "end_ns,end_event,cycles,pmu_status,pmu_reason,pmu_enabled_ns,pmu_running_ns,"
-    "tls13,resumed,early_data,peer_cert_present,peer_verified,server_first,transport_status,cf_record_end";
+    "tls13,resumed,early_data,peer_cert_present,peer_verified,server_first,transport_status,cf_record_end,"
+    "peer_signature_scheme,client_key_shares,negotiated_group,negotiated_suite,hrr,selected_psk,offered_psk";
 
 // Role records contain one physical line per row. Quotes/commas in a reason
 // are escaped; line breaks are reserved for record boundaries.

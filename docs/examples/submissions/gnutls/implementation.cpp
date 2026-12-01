@@ -3,6 +3,7 @@
 #include <gnutls/x509.h>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 #include <cstring>
@@ -82,26 +83,89 @@ void turtle_tls_free(turtle_tls *tls) {
     delete tls;
 }
 
-static bool setup_session(turtle_tls *tls, gnutls_session_t &session, bool server, bool early) {
+static const char *group_name(uint16_t id) {
+    switch (id) {
+    case 23: return "SECP256R1";
+    case 24: return "SECP384R1";
+    case 25: return "SECP521R1";
+    case 29: return "X25519";
+    case 30: return "X448";
+    case 4587: return "SECP256R1-MLKEM768";
+    case 4588: return "X25519-MLKEM768";
+    case 4589: return "SECP384R1-MLKEM1024";
+    default: return nullptr;
+    }
+}
+
+static constexpr struct {
+    uint16_t code;
+    const char *name;
+} signatures[] = {
+    {0x0403, "ECDSA-SECP256R1-SHA256"}, {0x0503, "ECDSA-SECP384R1-SHA384"},
+    {0x0603, "ECDSA-SECP521R1-SHA512"}, {0x0804, "RSA-PSS-RSAE-SHA256"},
+    {0x0805, "RSA-PSS-RSAE-SHA384"},   {0x0806, "RSA-PSS-RSAE-SHA512"},
+    {0x0807, "EdDSA-Ed25519"},         {0x0808, "EdDSA-Ed448"},
+    {0x0809, "RSA-PSS-SHA256"},        {0x080a, "RSA-PSS-SHA384"},
+    {0x080b, "RSA-PSS-SHA512"},        {0x0904, "ML-DSA-44"},
+    {0x0905, "ML-DSA-65"},             {0x0906, "ML-DSA-87"},
+};
+
+static const char *signature_name(uint16_t id) {
+    for (auto scheme : signatures)
+        if (scheme.code == id)
+            return scheme.name;
+    return nullptr;
+}
+
+static const char *cipher_name(uint16_t id) {
+    switch (id) {
+    case 0x1301: return "AES-128-GCM";
+    case 0x1302: return "AES-256-GCM";
+    case 0x1303: return "CHACHA20-POLY1305";
+    case 0x1304: return "AES-128-CCM";
+    case 0x1305: return "AES-128-CCM-8";
+    default: return nullptr;
+    }
+}
+
+static int setup_session(turtle_tls *tls, gnutls_session_t &session, bool server, bool early,
+                         const char *priorities) {
     const unsigned mode = static_cast<unsigned>(server ? GNUTLS_SERVER : GNUTLS_CLIENT);
     const unsigned flags = mode | GNUTLS_NO_TICKETS | GNUTLS_NO_AUTO_SEND_TICKET |
                            GNUTLS_NO_SIGNAL | (early ? GNUTLS_ENABLE_EARLY_START : 0);
-    if (gnutls_init(&session, flags) < 0 ||
-        gnutls_priority_set_direct(session, "NORMAL:-VERS-ALL:+VERS-TLS1.3", nullptr) < 0 ||
-        gnutls_credentials_set(session, GNUTLS_CRD_CERTIFICATE, tls->credentials) < 0)
-        return false;
+    if (gnutls_init(&session, flags) < 0)
+        return EINVAL;
+    const int policy = gnutls_priority_set_direct(session, priorities, nullptr);
+    if (policy == GNUTLS_E_INVALID_REQUEST || policy == GNUTLS_E_NO_PRIORITIES_WERE_SET ||
+        policy == GNUTLS_E_NO_CIPHER_SUITES)
+        return ENOTSUP;
+    if (policy < 0)
+        return EINVAL;
+    if (gnutls_credentials_set(session, GNUTLS_CRD_CERTIFICATE, tls->credentials) < 0)
+        return EINVAL;
     gnutls_transport_set_int(session, tls->fd);
     if (tls->peer) {
         if (server)
             gnutls_certificate_server_set_request(session, GNUTLS_CERT_REQUIRE);
         else if (gnutls_server_name_set(session, GNUTLS_NAME_DNS, tls->peer, std::strlen(tls->peer)) < 0)
-            return false;
+            return EINVAL;
         gnutls_session_set_verify_cert2(session, tls->verification, 2, 0);
     }
-    return true;
+    return 0;
 }
 
-static bool setup(turtle_tls *tls, const turtle_tls_config *config) {
+static int setup(turtle_tls *tls, const turtle_tls_config *config) {
+    const char *group = group_name(config->group_id);
+    const char *signature = signature_name(config->signature_scheme);
+    const char *cipher = cipher_name(config->cipher_suite);
+    if (!group || !signature || (!cipher && config->cipher_suite) ||
+        gnutls_group_get_id(group) == GNUTLS_GROUP_INVALID ||
+        gnutls_sign_get_id(signature) == GNUTLS_SIGN_UNKNOWN)
+        return ENOTSUP;
+    char priorities[160];
+    std::snprintf(priorities, sizeof(priorities),
+                  "NORMAL:-VERS-ALL:+VERS-TLS1.3:-GROUP-ALL:+GROUP-%s:-SIGN-ALL:+SIGN-%s%s%s",
+                  group, signature, cipher ? ":-CIPHER-ALL:+" : "", cipher ? cipher : "");
     const bool server = config->role == TURTLE_SERVER;
     const bool mutual = config->auth == TURTLE_MUTUAL_AUTH;
     tls->client = !server;
@@ -109,30 +173,34 @@ static bool setup(turtle_tls *tls, const turtle_tls_config *config) {
     tls->report_session = config->report_session;
     tls->greeting_written = config->greeting_written;
     if (gnutls_certificate_allocate_credentials(&tls->credentials) < 0)
-        return false;
+        return EINVAL;
     if (server || mutual) {
         if (!config->cert_file || !config->key_file ||
             gnutls_certificate_set_x509_key_file(tls->credentials, config->cert_file,
                                                 config->key_file, GNUTLS_X509_FMT_PEM) < 0)
-            return false;
+            return EINVAL;
     }
     if (!server || mutual) {
         if (!config->ca_file || !config->server_name || !*config->server_name ||
             gnutls_certificate_set_x509_trust_file(tls->credentials, config->ca_file, GNUTLS_X509_FMT_PEM) <= 0)
-            return false;
+            return EINVAL;
         tls->peer = strdup(config->server_name);
         if (!tls->peer)
-            return false;
+            return EINVAL;
         static unsigned char server_purpose[] = GNUTLS_KP_TLS_WWW_SERVER;
         static unsigned char client_purpose[] = GNUTLS_KP_TLS_WWW_CLIENT;
         tls->verification[0] = {GNUTLS_DT_DNS_HOSTNAME, reinterpret_cast<unsigned char *>(tls->peer), 0};
         tls->verification[1] = {GNUTLS_DT_KEY_PURPOSE_OID, server ? client_purpose : server_purpose, 0};
     }
-    return setup_session(tls, tls->session, server, false) &&
-           (!server || mutual || setup_session(tls, tls->early, true, true));
+    const int error = setup_session(tls, tls->session, server, false, priorities);
+    if (error || !server || mutual)
+        return error;
+    return setup_session(tls, tls->early, true, true, priorities);
 }
 
 turtle_tls *turtle_tls_setup(const turtle_tls_config *config, int connected_fd) {
+    if (!config || connected_fd < 0)
+        return nullptr;
     auto *tls = new (std::nothrow) turtle_tls{};
     if (!tls)
         return nullptr;
@@ -142,9 +210,11 @@ turtle_tls *turtle_tls_setup(const turtle_tls_config *config, int connected_fd) 
         return nullptr;
     }
     tls->fd = connected_fd;
-    if (setup(tls, config))
+    const int error = setup(tls, config);
+    if (!error)
         return tls;
     turtle_tls_free(tls);
+    errno = error;
     return nullptr;
 }
 
@@ -188,7 +258,19 @@ static turtle_status session_facts(turtle_tls *tls) {
     if (!v13 || resumed || early || (tls->peer && !verified))
         return TURTLE_TLS_ERROR;
     if (tls->report_session) {
-        const turtle_session_info facts{v13, resumed, early, have_cert, verified};
+        uint16_t peer_scheme = 0;
+        if (verified) {
+            const int sign = tls->client ? gnutls_sign_algorithm_get(tls->session)
+                                         : gnutls_sign_algorithm_get_client(tls->session);
+            const char *name = gnutls_sign_get_name(static_cast<gnutls_sign_algorithm_t>(sign));
+            if (name)
+                for (auto scheme : signatures)
+                    if (std::strcmp(name, scheme.name) == 0) {
+                        peer_scheme = scheme.code;
+                        break;
+                    }
+        }
+        const turtle_session_info facts{v13, resumed, early, have_cert, verified, peer_scheme};
         tls->report_session(tls->context, &facts);
     }
     return TURTLE_TLS_OK;

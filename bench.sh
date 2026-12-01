@@ -29,12 +29,14 @@ default_output_dir() {
 usage() {
     printf '%s\n' "Usage: $0 [--scenario S0|S1|S2|S3|S4|all] [--role client|server|both] [--auth server|mtls|both]" \
         '       [--rtt-ms N] [--loss-pct N] [--warmups N] [--repetitions N] [--timeout-ms N] [--tcp-nodelay on|off]' \
-        '       [--out NEW_DIRECTORY] [--credentials DIR] [--use MODULE] [-- NATIVE_ARGS...]' \
-        "       $0 --build-only [--out NEW_DIRECTORY | --resume PREVIOUS_OUTPUT] [--use MODULE] [-- NATIVE_ARGS...]" \
+        '       [--out NEW_DIRECTORY] [--credentials DIR] [build options] [-- NATIVE_ARGS...]' \
+        "       $0 --build-only [--out NEW_DIRECTORY | --resume PREVIOUS_OUTPUT] [build options] [-- NATIVE_ARGS...]" \
         "       $0 --run-from BUILD_JOB [--out NEW_RUN] [run options]" \
+        '       Build options: [--group NAME|ID] [--signature NAME|ID] [--cipher-suite NAME|ID] [--use MODULE]' \
         '       --build-only links both role binaries without running any connections.' \
-        '       --resume reuses an already staged native build; pass the same native arguments.' \
-        '       --run-from runs a linked build without rebuilding it.' \
+        '       --resume reuses the staged TLS settings; pass the same native arguments.' \
+        '       --run-from runs a linked build with its sealed TLS settings; no build options.' \
+        '       TLS defaults: X25519MLKEM768 and ecdsa_secp256r1_sha256; cipher suite not pinned.' \
         '       --rtt-ms adds half of N ms per direction; --loss-pct drops packets with probability N% in each direction.' \
         '       --timeout-ms is the per-attempt limit including TCP setup, TLS and app I/O (default 65000 ms).' \
         '       Defaults: S3, client, server authentication, 5 warm-ups, 2 samples, zero added RTT and loss, TCP_NODELAY on.' \
@@ -45,7 +47,52 @@ usage() {
 case ${1-} in -h|--help) usage; exit 0;; esac
 role=client scenario=S3 auth=server warmups=5 repetitions=2 rtt=0 loss=0
 out= credentials= resume= build_only= run_options= nodelay=on
-run_from= use_option= timeout_ms=
+run_from= use_option= timeout_ms= group= signature= suite=
+unset TURTLE_GROUP_ID TURTLE_SIGNATURE_ID TURTLE_CIPHER_SUITE_ID
+tls_id() {
+    case "$1:$2" in
+        --group:X25519MLKEM768) id=4588;;
+        --group:SecP256r1MLKEM768) id=4587;;
+        --group:SecP384r1MLKEM1024) id=4589;;
+        --group:MLKEM512) id=512;;
+        --group:MLKEM768) id=513;;
+        --group:MLKEM1024) id=514;;
+        --group:X25519|--group:x25519) id=29;;
+        --group:X448|--group:x448) id=30;;
+        --group:secp256r1|--group:P-256) id=23;;
+        --group:secp384r1|--group:P-384) id=24;;
+        --group:secp521r1|--group:P-521) id=25;;
+        --signature:ecdsa_secp256r1_sha256) id=1027;;
+        --signature:ecdsa_secp384r1_sha384) id=1283;;
+        --signature:ecdsa_secp521r1_sha512) id=1539;;
+        --signature:rsa_pss_rsae_sha256) id=2052;;
+        --signature:ed25519) id=2055;;
+        --signature:ed448) id=2056;;
+        --signature:mldsa44) id=2308;;
+        --signature:mldsa65) id=2309;;
+        --signature:mldsa87) id=2310;;
+        --cipher-suite:TLS_AES_128_GCM_SHA256) id=4865;;
+        --cipher-suite:TLS_AES_256_GCM_SHA384) id=4866;;
+        --cipher-suite:TLS_CHACHA20_POLY1305_SHA256) id=4867;;
+        *)
+            case $2 in
+                0[xX]*)
+                    hex=${2#??}
+                    case $hex in
+                        ''|*[!0-9a-fA-F]*|?????*) id=;;
+                        *) id=$(printf '%d' "$2");;
+                    esac;;
+                ''|*[!0-9]*) id=;;
+                *) id=${2#"${2%%[!0]*}"};;
+            esac;;
+    esac
+    if [ -n "$id" ] && [ "${#id}" -le 5 ] && [ "$id" -gt 0 ] && [ "$id" -le 65535 ]; then
+        printf '%s\n' "$id"
+    else
+        printf '%s expects a single TLS name or a code point from 1 to 65535 (decimal or 0x hex)\n' "$1" >&2
+        return 2
+    fi
+}
 while [ "$#" != 0 ]; do
     case $1 in
       --) shift; break;;
@@ -69,6 +116,9 @@ while [ "$#" != 0 ]; do
             { echo '--timeout-ms expects an integer from 1 to 2147483647 ms' >&2; exit 2; };;
       --resume) resume=$2;;
       --run-from) [ -n "$2" ] || { usage >&2; exit 2; }; run_from=$2;;
+      --group) group=$(tls_id "$1" "$2");;
+      --signature) signature=$(tls_id "$1" "$2");;
+      --cipher-suite) suite=$(tls_id "$1" "$2");;
       --use) use_option=yes; TURTLE_USE_MODULE=$2; export TURTLE_USE_MODULE;;
       --credentials) [ -n "$2" ] || { usage >&2; exit 2; }; credentials=$2;;
       *) printf 'Unknown benchmark argument: %s\n' "$1" >&2; usage >&2; exit 2;;
@@ -122,6 +172,8 @@ lock_build() {
     flock -sn 9 || { echo "Submission build is being updated: $1" >&2; exit 2; }
 }
 if [ -n "$run_from" ]; then
+    [ -z "$group$signature$suite" ] ||
+        { echo '--run-from does not accept --group, --signature, or --cipher-suite; select these when building' >&2; exit 2; }
     [ -z "$resume$build_only$use_option${TURTLE_USE_MODULE-}" ] && [ "$#" = 0 ] ||
         { echo '--run-from does not accept --build-only, --resume, --use or native build arguments' >&2; exit 2; }
     old=$(realpath -e -- "$run_from") ||
@@ -165,7 +217,16 @@ if [ -n "$resume" ]; then
     [ -z "$out" ] && [ -f "$resume/build/native.ok" ] && [ ! -e "$resume/runs" ] || { echo 'Resume is for a pending native build without benchmark cases' >&2; exit 2; }
     out=$(realpath -e -- "$resume")
 elif [ -n "$out" ]; then
-    mkdir -p -- "$(dirname -- "$out")"; mkdir -- "$out"; out=$(realpath -e -- "$out")
+    parent=$(dirname -- "$out")
+    mkdir -p -- "$parent"
+    # Some mkdir implementations report success to both racing callers.
+    (
+        flock -x 8 || exit 2
+        [ ! -e "$out" ] && [ ! -L "$out" ] ||
+            { echo "Build output already exists: $out" >&2; exit 2; }
+        mkdir -- "$out"
+    ) 8<"$parent"
+    out=$(realpath -e -- "$out")
 else
     mkdir -p -- "$base"
     out=$(realpath -e -- "$(mktemp -d -- "$base/submission-XXXXXXXX")")
@@ -173,7 +234,8 @@ fi
 printf 'Submission: %s/implementations\nResults: %s\n' "$root" "$out"
 cmake -S "$root" -B "$fw" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build "$fw" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}" --target turtle-submission-roles turtle-submission-job
-"$root/tools/build-implementation.sh" "$root" "$fw" "$out/build" "$@"
+TURTLE_GROUP_ID="$group" TURTLE_SIGNATURE_ID="$signature" TURTLE_CIPHER_SUITE_ID="$suite" \
+    "$root/tools/build-implementation.sh" "$root" "$fw" "$out/build" "$@"
 if [ -n "$build_only" ]; then
     printf 'Build only: %s/build/bin/{client,server}; no connections were started.\nBuild directory for --run-from: %s\n' "$out" "$out"
     exit 0

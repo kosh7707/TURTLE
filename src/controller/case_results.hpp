@@ -12,11 +12,38 @@
 
 namespace turtle::submission {
 
-inline const Fields result_columns{
+inline Fields append_fields(Fields fields, Fields suffix) {
+  for (auto &field : suffix)
+    fields.push_back(std::move(field));
+  return fields;
+}
+
+inline const Fields requested_profile_columns{
+    "requested_group", "requested_signature_scheme", "requested_suite"};
+inline const Fields profile_observation_columns{
+    "profile_status", "client_key_shares", "negotiated_group", "negotiated_suite",
+    "hrr", "selected_psk", "offered_psk", "server_signature_scheme", "client_signature_scheme"};
+
+inline std::string code_point(std::uint16_t id) { return id ? std::to_string(id) : ""; }
+
+inline Fields requested_profile_values(const Profile &p) {
+  return {code_point(p.group), code_point(p.signature), code_point(p.suite)};
+}
+
+inline Fields profile_observation_values(const ProfileObservation &p) {
+  const auto flag = [](std::optional<bool> value) {
+    return value.has_value() ? (*value ? "1" : "0") : "";
+  };
+  return {name(p.status), p.client_key_shares, code_point(p.group), code_point(p.suite),
+          flag(p.hrr), flag(p.selected_psk), flag(p.offered_psk),
+          code_point(p.server_signature), code_point(p.client_signature)};
+}
+
+inline const Fields result_columns = append_fields(append_fields({
   "auth","scenario","measured_role","purpose","attempt","connection_id","state","task_success",
   "wall_ns","wall_status","cycles","pmu_status","pmu_reason","reason","start_ns","end_ns",
   "end_event","client_pid","server_pid","case_dir","client_stderr","server_stderr","network_state"
-};
+}, requested_profile_columns), profile_observation_columns);
 
 inline Fields result_values(const Result &r) {
   return {name(r.state), name(r.task), r.wall ? std::to_string(r.wall->elapsed()) : "",
@@ -55,11 +82,12 @@ class CaseRows {
   using Path = std::filesystem::path;
   Path relative_, file_;
   Case case_;
+  Profile profile_;
   std::ofstream spool_;
 
-  inline static const Fields pending_columns{"purpose","attempt","connection_id","client_pid",
+  inline static const Fields pending_columns = append_fields({"purpose","attempt","connection_id","client_pid",
       "server_pid","state","task_success","reason","start_ns","end_ns","end_event",
-      "pmu_status","cycles","pmu_reason"};
+      "pmu_status","cycles","pmu_reason"}, profile_observation_columns);
   static constexpr const char *network_unavailable = "sample window network evidence unavailable";
 
   static const char *purpose_name(Purpose purpose) noexcept {
@@ -104,6 +132,16 @@ class CaseRows {
     if (!cycles.empty())
       r.pmu.cycles = number<uint64_t>(cycles);
     r.pmu.reason = raw.at("pmu_reason");
+    using enum ProfileStatus;
+    r.profile = {
+      decode(raw.at("profile_status"), {not_checked, matched, mismatch, unobserved}),
+      raw.at("client_key_shares"),
+      profile_id(raw.at("negotiated_group")).value_or(0),
+      profile_id(raw.at("negotiated_suite")).value_or(0),
+      profile_id(raw.at("server_signature_scheme")).value_or(0),
+      profile_id(raw.at("client_signature_scheme")).value_or(0),
+      profile_flag(raw.at("hrr")), profile_flag(raw.at("selected_psk")), profile_flag(raw.at("offered_psk"))
+    };
     return row;
   }
 
@@ -118,24 +156,25 @@ class CaseRows {
     values.push_back((relative_ / "client.stderr").string());
     values.push_back((relative_ / "server.stderr").string());
     values.emplace_back(network_state);
-    return values;
+    return append_fields(append_fields(std::move(values), requested_profile_values(profile_)),
+                         profile_observation_values(row.result.profile));
   }
 
 public:
-  CaseRows(const Path &dir, Path relative, Case benchmark)
+  CaseRows(const Path &dir, Path relative, Case benchmark, Profile profile)
       : relative_(std::move(relative)), file_(dir / "attempts.pending.csv"),
-        case_(std::move(benchmark)), spool_(file_) {
+        case_(std::move(benchmark)), profile_(profile), spool_(file_) {
     write_row(spool_, pending_columns);
   }
 
   void append(const AttemptRow &attempt) {
     const auto &r = attempt.result;
-    write_row(spool_, {purpose_name(attempt.purpose), std::to_string(attempt.index), attempt.id,
+    write_row(spool_, append_fields({purpose_name(attempt.purpose), std::to_string(attempt.index), attempt.id,
                        std::to_string(attempt.client), std::to_string(attempt.server), name(r.state),
                        name(r.task), r.reason, r.wall ? std::to_string(r.wall->start) : "",
                        r.wall ? std::to_string(r.wall->end) : "", r.event ? name(*r.event) : "",
                        measure::name(r.pmu.status), r.pmu.cycles ? std::to_string(*r.pmu.cycles) : "",
-                       r.pmu.reason});
+                       r.pmu.reason}, profile_observation_values(r.profile)));
     spool_.flush();
     if (!spool_)
       throw std::runtime_error("could not flush attempt spool");

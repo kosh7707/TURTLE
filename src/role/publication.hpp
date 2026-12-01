@@ -140,6 +140,37 @@ struct FinalEvidenceBatch {
     out << ',' << (!transport ? "not_collected" : transport->complete ? "complete" : "incomplete") << ',';
     if (transport && transport->offset)
       out << transport->offset;
+    out << ',';
+    if (session.peer_signature_scheme)
+      out << session.peer_signature_scheme;
+    const auto hello = transport && transport->complete && transport->storage.hello
+                           ? transport->storage.hello->evidence() : HelloEvidence{};
+    out << ',';
+    if (hello.client_shares) {
+      const auto &shares = *hello.client_shares;
+      if (!shares.count)
+        out << "none";
+      for (size_t i = 0; i < shares.count; ++i) {
+        if (i)
+          out << ':';
+        out << shares.ids[i];
+      }
+    }
+    out << ',';
+    if (hello.selection && hello.selection->group)
+      out << hello.selection->group;
+    out << ',';
+    if (hello.selection)
+      out << hello.selection->suite;
+    out << ',';
+    if (hello.hrr)
+      out << (*hello.hrr ? 1 : 0);
+    out << ',';
+    if (hello.selection)
+      out << (hello.selection->psk ? 1 : 0);
+    out << ',';
+    if (hello.offered_psk)
+      out << (*hello.offered_psk ? 1 : 0);
     out << '\n';
   }
 
@@ -240,7 +271,7 @@ private:
         const auto status = job->batch.publish(job->files);
         TransportTrace::Storage trace;
         if (job->batch.transport)
-          trace = std::move(job->batch.transport->rows);
+          trace = std::move(job->batch.transport->storage);
         job.reset();
         lock.lock();
         report_.final = status;

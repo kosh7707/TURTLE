@@ -301,7 +301,8 @@ inline NativeErrorEvidence verify_native_error(const fs::path &dir, const std::s
 
 inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
                      const fs::path &build, const std::vector<fs::path> &libs,
-                     pid_t client_pid, pid_t server_pid, const ExchangeReport &exchange) {
+                     pid_t client_pid, pid_t server_pid, const ExchangeReport &exchange,
+                     const Profile &profile) {
   Result result;
   const std::array expected_pid{client_pid, server_pid};
   std::array<std::optional<RoleEvidence>, 2> records;
@@ -383,7 +384,13 @@ inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
     const auto &client = *records[0], &server = *records[1];
     prove_task(c, client, server);
     result.task = TaskProof::verified;
-    // An explicit publication failure vetoes metrics, even with proof of Task.
+    const auto *profile_error = check_profile(profile, client.row, server.row, c.role == "server",
+                                              c.auth == "mtls", result.profile);
+    if (*profile_error) {
+      if (!result.reason.empty()) result.reason += "; ";
+      result.reason += profile_error;
+    }
+    // Profile agreement and successful publication are mandatory for metric adoption.
     if (!result.reason.empty())
       return result;
 
