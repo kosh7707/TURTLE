@@ -72,7 +72,7 @@ class CaseRunner {
     const auto &p = options_.profile;
     return {(options_.build / "bin" / role).string(), Network::server_ip,
             std::to_string(benchmark_server_port), dir.string(),
-            role == c.role ? "measured" : "peer", c.scenario, c.auth, options_.credentials.string(),
+            role == c.role ? "measured" : "peer", c.task, c.auth, options_.credentials.string(),
             std::to_string(p.group), std::to_string(p.signature), std::to_string(p.suite)};
   }
 

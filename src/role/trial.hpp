@@ -1,6 +1,6 @@
 #pragma once
 
-#include "benchmark/scenario.hpp"
+#include "benchmark/task.hpp"
 #include "measure/transport.hpp"
 
 #include <algorithm>
@@ -92,7 +92,7 @@ struct TrialEvidence {
 
 template<bool Server>
 class Trial {
-  const char scenario_;
+  const char task_;
   const bool mutual_;
   bool started_ = false, accepting_session_ = false, accepting_greeting_ = false;
   bool app_log_complete_ = true, invalid_report_ = false;
@@ -230,9 +230,9 @@ class Trial {
   }
 
 public:
-  Trial(char scenario, bool mutual, Interval &interval)
-      : scenario_(scenario), mutual_(mutual), interval_(interval),
-        end_(endpoint(scenario, Server)) {}
+  Trial(char task, bool mutual, Interval &interval)
+      : task_(task), mutual_(mutual), interval_(interval),
+        end_(endpoint(task, Server)) {}
 
   bool receipt_session_proved() const noexcept {
     return !invalid_report_ && greeting_accepted_ == sad1.size() && session_ &&
@@ -274,7 +274,7 @@ public:
   }
 
   void run(turtle_tls *tls, TransportTrace *client_finished) {
-    const auto [request, greeting, reply] = turtle::submission::scenario_shape(scenario_);
+    const auto [request, greeting, reply] = turtle::submission::task_shape(task_);
     if (end_ == Endpoint::greeting_full_read)
       receive(tls, sad1, "SAD1");
     handshake(tls, Server && greeting, client_finished);

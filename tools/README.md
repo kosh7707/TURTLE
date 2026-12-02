@@ -38,11 +38,11 @@ work=$(mktemp -d)
 
 ```sh
 ./tools/prepare-credentials.sh --out "$work/credentials" --generate
-./bench.sh --run-from "$work/build" --out "$work/s0" --scenario S0 \
+./bench.sh --run-from "$work/build" --out "$work/s0" --task S0 \
   --auth mtls --credentials "$work/credentials" --warmups 1 --repetitions 1
 ```
 
-To generate and run in one command, use `./bench.sh --run-from "$work/build" --generate-credentials "$work/fresh-creds" --scenario S0`. For comparisons, generate once and reuse the **same** set with `--credentials` instead of generating a new set for each run. [`generate-test-certs.sh`](generate-test-certs.sh) also supports full generation as `./tools/generate-test-certs.sh NEW_DIR`.
+To generate and run in one command, use `./bench.sh --run-from "$work/build" --generate-credentials "$work/fresh-creds" --task S0`. For comparisons, generate once and reuse the **same** set with `--credentials` instead of generating a new set for each run. [`generate-test-certs.sh`](generate-test-certs.sh) also supports full generation as `./tools/generate-test-certs.sh NEW_DIR`.
 
 ## Prepare credentials from separate files
 
@@ -62,7 +62,7 @@ For example, keep the existing server pair and issue only a new client certifica
   --ca "$work/credentials/ca.crt" --ca-key "$work/credentials/ca.key" \
   --server-cert "$work/credentials/server.crt" --server-key "$work/credentials/server.key" \
   --generate-client
-./bench.sh --run-from "$work/build" --out "$work/mixed-s0" --scenario S0 \
+./bench.sh --run-from "$work/build" --out "$work/mixed-s0" --task S0 \
   --auth mtls --credentials "$work/mixed-creds" --warmups 1 --repetitions 1
 ```
 

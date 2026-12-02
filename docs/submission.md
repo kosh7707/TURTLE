@@ -62,7 +62,7 @@ For a measured S2 server, the hooks can also supply `client_finished_record`. If
 
 ## Running a benchmark
 
-Build once, then use `./bench.sh --run-from JOB --out NEW_RUN --credentials DIR` for each experiment. `--scenario all --role both --auth both` selects 20 separate cases. Each attempt gets a fresh TCP connection and non-resumed TLS session. A client/server process pair completes `--warmups W` warm-ups (default 5) with valid task, profile and timing evidence before opening its sample window. `--repetitions N` targets **N verified latency samples per case**. Warm-ups and failed attempts do not count toward N.
+Build once, then use `./bench.sh --run-from JOB --out NEW_RUN --credentials DIR` for each experiment. `--task all --role both --auth both` selects 20 separate cases. Each attempt gets a fresh TCP connection and non-resumed TLS session. A client/server process pair completes `--warmups W` warm-ups (default 5) with valid task, profile and timing evidence before opening its sample window. `--repetitions N` targets **N verified latency samples per case**. Warm-ups and failed attempts do not count toward N.
 
 `--timeout-ms N` sets one time budget per warm-up or sample (integer from 1 to 2,147,483,647 ms; default 65,000 ms). The monotonic deadline runs from the controller dispatching the attempt until both roles report completion, including TCP connection, TLS setup, handshake, application work and the role evidence handoff. Progress does not reset it. Role startup and network probes/queue readback have separate limits; the deadline does not change the measured TLS interval below. Pick a timeout before the experiment, allow for TCP retransmissions, and keep it and the retry limit fixed across conditions whose success rates or timings you compare.
 
@@ -87,7 +87,7 @@ For the supplied bridges, use PEM files. Put the trust anchor in `ca.crt`. In ea
 
 Keep credentials separate from the checkout, build jobs, and run directories. Use a directory whose resolved path has no control characters so its name can be recorded in `build.csv`. Keep its contents unchanged during a run and reuse the same set with `--credentials` when comparing implementations with the same authentication inputs. To assemble separate server and client files or explicitly issue a missing test certificate, use the [credential preparation tool](../tools/README.md#prepare-credentials-from-separate-files). Do not publish private keys.
 
-## Scenarios and timing boundaries
+## Tasks and timing boundaries
 
 See [Task flows and timing](../README.md#task-flows-and-timing) for the five exchanges and their client and server endpoints. Wall time uses the measured role's monotonic clock and includes time waiting for the network. The other role executes and validates the exchange without timing or transport hooks.
 

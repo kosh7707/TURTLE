@@ -27,7 +27,7 @@ default_output_dir() {
     external_path "$data/turtle/runs"
 }
 usage() {
-    printf '%s\n' "Usage: $0 CREDENTIALS [--scenario S0|S1|S2|S3|S4|all] [--role client|server|both] [--auth server|mtls|both]" \
+    printf '%s\n' "Usage: $0 CREDENTIALS [--task S0|S1|S2|S3|S4|all] [--role client|server|both] [--auth server|mtls|both]" \
         '       [--rtt-ms N] [--loss-pct N] [--warmups N] [--repetitions N] [--tcp-nodelay on|off]' \
         '       [--timeout-ms N] [--max-consecutive-timeouts N]' \
         '       [--out NEW_DIRECTORY] [build options] [-- NATIVE_ARGS...]' \
@@ -50,7 +50,7 @@ usage() {
         '       Override with TURTLE_BUILD_DIR or TURTLE_OUTPUT_DIR.'
 }
 case ${1-} in -h|--help) usage; exit 0;; esac
-role=client scenario=S3 auth=server warmups=5 repetitions=2 rtt=0 loss=0
+role=client task=S3 auth=server warmups=5 repetitions=2 rtt=0 loss=0
 out= credentials= credential_option= resume= build_only= run_options= nodelay=on
 run_from= use_option= timeout_ms= max_timeouts= group= signature= suite=
 unset TURTLE_GROUP_ID TURTLE_SIGNATURE_ID TURTLE_CIPHER_SUITE_ID
@@ -112,11 +112,11 @@ while [ "$#" != 0 ]; do
     case $1 in
       --) shift; break;;
       --build-only) build_only=yes; shift; continue;;
-      --role|--scenario|--auth|--warmups|--repetitions|--credentials|--generate-credentials|--tcp-nodelay|--rtt-ms|--loss-pct|--timeout-ms|--max-consecutive-timeouts) run_options=yes;;
+      --role|--task|--auth|--warmups|--repetitions|--credentials|--generate-credentials|--tcp-nodelay|--rtt-ms|--loss-pct|--timeout-ms|--max-consecutive-timeouts) run_options=yes;;
     esac
     [ "$#" -ge 2 ] || { usage >&2; exit 2; }
     case $1 in
-      --role) role=$2;; --scenario) scenario=$2;; --auth) auth=$2;;
+      --role) role=$2;; --task) task=$2;; --auth) auth=$2;;
       --warmups) warmups=$2;; --repetitions) repetitions=$2;; --out) out=$2;;
       --tcp-nodelay) nodelay=$2;;
       --rtt-ms) rtt=$2;; --loss-pct) loss=$2;;
@@ -138,7 +138,7 @@ while [ "$#" != 0 ]; do
 done
 [ -z "$build_only" ] || [ -z "$run_options" ] || { echo '--build-only does not accept run options' >&2; exit 2; }
 case $role in client|server|both) ;; *) usage >&2; exit 2;; esac
-case $scenario in S[0-4]|all) ;; *) usage >&2; exit 2;; esac
+case $task in S[0-4]|all) ;; *) usage >&2; exit 2;; esac
 case $auth in server|mtls|both) ;; *) usage >&2; exit 2;; esac
 case $nodelay in on|off) ;; *) usage >&2; exit 2;; esac
 for count in "$warmups" "$repetitions"; do
@@ -182,7 +182,7 @@ run_locked() {
     export TURTLE_TCP_NODELAY=$nodelay
     # Verify with trusted checkout code before handing this PID (and lock)
     # to a sealed binary. The checker owns hashing until it can exec.
-    set -- "$role" "$scenario" "$auth" "$warmups" "$repetitions" "$credentials" "$rtt" "$loss"
+    set -- "$role" "$task" "$auth" "$warmups" "$repetitions" "$credentials" "$rtt" "$loss"
     if [ -n "$timeout_ms$max_timeouts" ]; then set -- "$@" "${timeout_ms:-65000}"; fi
     if [ -n "$max_timeouts" ]; then set -- "$@" "$max_timeouts"; fi
     exec env --default-signal=INT,TERM sh "$root/tools/reuse-build.sh" \

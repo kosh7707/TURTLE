@@ -97,10 +97,10 @@ public:
   ApplicationWitness result() const noexcept { return result_; }
 };
 
-inline ApplicationWitness check_application(const fs::path &path, const std::string &scenario,
+inline ApplicationWitness check_application(const fs::path &path, const std::string &task,
                                             bool server, bool expect_witness = false) {
-  const char id = scenario_id(scenario);
-  const auto [request, greet, reply] = scenario_shape(id);
+  const char id = task_id(task);
+  const auto [request, greet, reply] = task_shape(id);
   const std::string mismatch = "application transcript mismatch";
   CsvInput file(path);
   Record row;
@@ -211,9 +211,9 @@ inline void assess_measurement(const Case &c, const Record &measured,
                                const fs::path &transport_path, const ApplicationWitness &app,
                                Result &result) {
   evidence(measured.at("transport_status") == "complete", "continuous transport coverage not confirmed");
-  const auto scenario = scenario_id(c.scenario);
-  evidence(scenario != '\0', "invalid measurement scenario");
-  const auto expected_event = endpoint(scenario, c.role == "server");
+  const auto task = task_id(c.task);
+  evidence(task != '\0', "invalid measurement task");
+  const auto expected_event = endpoint(task, c.role == "server");
   evidence(measured.at("end_event") == name(expected_event), "wrong local timing endpoint");
 
   const auto &wall_status = measured.at("wall_status");
@@ -247,7 +247,7 @@ inline void assess_measurement(const Case &c, const Record &measured,
   }
   // Only S0 requires positive sends and receives within the whole interval.
   const auto receipt_time = check_transport(transport_path, receipt_offset,
-                                            scenario == '0' ? interval : std::nullopt);
+                                            task == '0' ? interval : std::nullopt);
   if (interval && needs_finished_receipt)
     evidence(receipt_time && receipt_time == interval->end, "client Finished record does not match transport return");
 
@@ -286,13 +286,13 @@ inline ApplicationWitness prove_local_task(const Case &c, const RoleEvidence &ro
   evidence(local && remote, "unmatched TCP connection");
   evidence((server ? local : remote) == benchmark_server_port, "incorrect fixed server TCP port");
   verify_tls_session(r, !server || c.auth == "mtls");
-  if (server && scenario_shape(scenario_id(c.scenario)).greeting)
+  if (server && task_shape(task_id(c.task)).greeting)
     evidence(r.at("server_first") == "1", "server-first greeting path not confirmed");
   else
     evidence(r.at("server_first").empty(), "unexpected server-first greeting");
   const bool witness = !server && c.role == "client" &&
-                       endpoint(scenario_id(c.scenario), false) == Endpoint::reply_first_read;
-  return check_application(role.base + ".app.csv", c.scenario, server, witness);
+                       endpoint(task_id(c.task), false) == Endpoint::reply_first_read;
+  return check_application(role.base + ".app.csv", c.task, server, witness);
 }
 
 inline std::array<ApplicationWitness, 2> prove_task(const Case &c, const RoleEvidence &client,

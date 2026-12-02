@@ -28,14 +28,14 @@ std::vector<fs::path> libraries(const fs::path &build) {
 }
 
 int run(int argc, char **argv) {
-  if (argc < 11 || argc > 13) throw std::runtime_error("internal job: expected build, output, role, scenario, auth, warmups, samples, credentials, RTT, loss and optional timeout in ms and consecutive timeout limit");
+  if (argc < 11 || argc > 13) throw std::runtime_error("internal job: expected build, output, role, task, auth, warmups, samples, credentials, RTT, loss and optional timeout in ms and consecutive timeout limit");
   const auto timeout_ms = argc >= 12 ? number<unsigned>(argv[11]) : 65000u;
   const auto max_timeouts = argc == 13 ? number<unsigned>(argv[12]) : 3u;
   evidence(timeout_ms >= 1 && timeout_ms <= std::numeric_limits<int>::max(), "invalid attempt timeout in ms");
   evidence(max_timeouts >= 1 && max_timeouts <= 100000, "invalid consecutive timeout limit");
   const auto build = fs::canonical(argv[1]), root = fs::canonical(argv[2]);
   const auto profile = read_profile(build / "tls-profile");
-  auto roles = select(argv[3],"both",{"client","server"}), scenarios = select(argv[4],"all",{"S0","S1","S2","S3","S4"}),
+  auto roles = select(argv[3],"both",{"client","server"}), tasks = select(argv[4],"all",{"S0","S1","S2","S3","S4"}),
        auths = select(argv[5],"both",{"server","mtls"});
   auto warm = number<unsigned>(argv[6]), samples = number<unsigned>(argv[7]);
   auto rtt = number<double>(argv[9]), loss = number<double>(argv[10]);
@@ -68,8 +68,8 @@ int run(int argc, char **argv) {
   write_row(results, result_columns);
   const CaseRunner run_case(std::move(options), cases, results);
   bool ok = true;
-  for (const auto &auth : auths) for (const auto &scenario : scenarios) for (const auto &role : roles)
-    if (!run_case({auth, scenario, role})) ok = false;
+  for (const auto &auth : auths) for (const auto &task : tasks) for (const auto &role : roles)
+    if (!run_case({auth, task, role})) ok = false;
   cases.close();
   results.close();
   evidence(cases && results, "could not finish run CSV files");

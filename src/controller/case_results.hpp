@@ -40,13 +40,13 @@ inline Fields profile_observation_values(const ProfileObservation &p) {
 }
 
 inline const Fields result_columns = append_fields(append_fields({
-  "auth","scenario","measured_role","purpose","attempt","connection_id","state","task_success",
+  "auth","task","measured_role","purpose","attempt","connection_id","state","task_success",
   "wall_ns","wall_status","reason","start_ns","end_ns",
   "end_event","client_pid","server_pid","case_dir","client_stderr","server_stderr","network_state"
 }, requested_profile_columns), profile_observation_columns);
 
 inline const Fields case_columns = append_fields({
-  "auth","scenario","measured_role","state","requested_samples","attempted_samples",
+  "auth","task","measured_role","state","requested_samples","attempted_samples",
   "task_successes","verified_samples","wall_samples","reason","case_dir","timeout_ms",
   "timed_out_samples","missing_samples","requested_warmups","attempted_warmups",
   "timed_out_warmups","max_consecutive_timeouts"
@@ -69,7 +69,7 @@ inline void write_case(std::ostream &out, const Case &c, const std::filesystem::
                        const Summary &summary, unsigned samples, unsigned warmups,
                        std::int64_t timeout_ms, unsigned max_timeouts) {
   const auto accepted = std::to_string(summary.accepted);
-  write_row(out, append_fields({c.auth, c.scenario, c.role, name(state), std::to_string(samples),
+  write_row(out, append_fields({c.auth, c.task, c.role, name(state), std::to_string(samples),
       std::to_string(summary.attempted), std::to_string(summary.successes), accepted, accepted,
       reason, path.string(), std::to_string(timeout_ms), std::to_string(summary.timed_out),
       std::to_string(samples - summary.accepted), std::to_string(warmups),
@@ -134,7 +134,7 @@ class CaseRows {
     }
     const auto &event = raw.at("end_event");
     if (!event.empty()) {
-      const auto expected = endpoint(scenario_id(case_.scenario), case_.role == "server");
+      const auto expected = endpoint(task_id(case_.task), case_.role == "server");
       r.event = decode(event, {expected});
     }
     using enum ProfileStatus;
@@ -151,7 +151,7 @@ class CaseRows {
   }
 
   Fields fields(const AttemptRow &row, const char *network_state) const {
-    Fields values{case_.auth, case_.scenario, case_.role, purpose_name(row.purpose),
+    Fields values{case_.auth, case_.task, case_.role, purpose_name(row.purpose),
                   std::to_string(row.index), row.id};
     for (auto &field : result_values(row.result))
       values.push_back(std::move(field));

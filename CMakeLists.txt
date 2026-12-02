@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(turtle VERSION 1.4.0 LANGUAGES CXX)
+project(turtle VERSION 1.5.0 LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "TURTLE requires Linux")

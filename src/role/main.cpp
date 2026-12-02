@@ -212,7 +212,7 @@ struct Role {
   sockaddr_in target;
   fs::path output;
   bool measured;
-  char scenario;
+  char task;
   bool mutual;
   std::string ca, cert, key;
   std::uint16_t group, signature, suite;
@@ -281,9 +281,9 @@ struct Role {
   bool attempt(const std::string &id, EvidenceWriter &writer,
                TransportTrace::Storage &next_trace) const {
     const EvidenceFiles files{(output / (id + "." + role)).string(), id, role};
-    const auto boundary = endpoint(scenario, server);
+    const auto boundary = endpoint(task, server);
     Interval interval(measured, boundary);
-    Trial<server> trial(scenario, mutual, interval);
+    Trial<server> trial(task, mutual, interval);
     const bool collect_receipt = measured && boundary == Endpoint::cf_transport_receive;
     std::optional<TransportTrace> trace;
     if (measured)
@@ -309,14 +309,14 @@ struct Role {
 
 int run(int argc, char **argv) {
   require(fcntl(role_control_fd, F_SETFD, FD_CLOEXEC) == 0, "missing controller channel");
-  require(argc == 11, "expected HOST PORT CASE_DIR measured|peer SCENARIO AUTH CREDENTIAL_DIR GROUP SIGNATURE SUITE");
+  require(argc == 11, "expected HOST PORT CASE_DIR measured|peer TASK AUTH CREDENTIAL_DIR GROUP SIGNATURE SUITE");
   const auto *setting = std::getenv("TURTLE_TCP_NODELAY");
   const string_view policy = setting ? setting : "on";
   require(policy == "on" || policy == "off", "invalid TCP_NODELAY setting");
-  const string_view mode = argv[4], scenario = argv[5], auth = argv[6];
+  const string_view mode = argv[4], selected_task = argv[5], auth = argv[6];
   require(mode == "measured" || mode == "peer", "invalid measurement mode");
-  const char task = scenario_id(scenario);
-  require(task != '\0', "invalid scenario");
+  const char task = task_id(selected_task);
+  require(task != '\0', "invalid task");
   require(auth == "server" || auth == "mtls", "invalid authentication mode");
   require(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR, "signal setup");
   const fs::path credentials(argv[7]);

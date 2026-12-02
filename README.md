@@ -30,7 +30,7 @@ credentials="$work/credentials"
 ./tools/prepare-implementation.sh openssl &&
   ./bench.sh --build-only --out "$work/build" &&
   ./bench.sh --run-from "$work/build" --out "$work/s0" \
-    --generate-credentials "$credentials" --scenario S0 --role client --auth server --repetitions 3
+    --generate-credentials "$credentials" --task S0 --role client --auth server --repetitions 3
 cat "$work/s0/cases.csv"
 ```
 
@@ -55,7 +55,7 @@ A blank `wall_ns` means no verified latency, not zero time. Read `cases.csv` for
 
 | Option | Choices | Default |
 |---|---|---|
-| [`--scenario`](#message-order-by-task) | S0 handshake; S1 client sends; S2 server greets; S3 request/reply; S4 greeting and request/reply; or `all` | S3 |
+| [`--task`](#message-order-by-task) | S0 handshake; S1 client sends; S2 server greets; S3 request/reply; S4 greeting and request/reply; or `all` | S3 |
 | `--role` | `client`, `server`, or `both` (separate cases, never simultaneous instrumentation) | client |
 | `--auth` | `server`, `mtls`, or `both` | server |
 | [Credentials](docs/submission.md#credentials) | `--credentials DIR` uses existing files; `--generate-credentials NEW_DIR` creates a disposable P-256 set | Choose one for each run; neither is used with `--build-only` |
@@ -70,7 +70,7 @@ Choose a different TLS profile when you **build**, with `--group`, `--signature`
 Reuse the **same linked build and credentials** for a different question: how long does it take the server to handle a request and send the reply with mutual authentication, 20 ms added RTT and 1% loss? The test helper creates both server and client credentials; if you supplied your own, make sure they include the client pair for mTLS.
 
 ```sh
-./bench.sh --run-from "$work/build" --out "$work/s3" --scenario S3 --role server \
+./bench.sh --run-from "$work/build" --out "$work/s3" --task S3 --role server \
   --credentials "$credentials" --auth mtls --rtt-ms 20 --loss-pct 1 \
   --repetitions 100 --timeout-ms 120000
 cat "$work/s3/cases.csv" "$work/s3/runs/mtls-S3-server/network.csv"
@@ -97,7 +97,7 @@ TURTLE has five tasks, **S0–S4**. Each uses a fresh TCP connection and a full 
 
 ### Message order by task
 
-The table shows the no-retry path for S0–S4. HelloRetryRequest (HRR) is not a benchmark scenario. A connection can complete the task after a retry or with a different TLS profile, but its measurements are not accepted.
+The table shows the no-retry path for S0–S4. HelloRetryRequest (HRR) is not a benchmark task. A connection can complete the task after a retry or with a different TLS profile, but its measurements are not accepted.
 
 `→` means “must precede”; parentheses list one sender’s messages in order. In `{ A || B }`, **both** sequences occur. Each keeps its own order, but they may interleave: `||` does not mean simultaneous transmission. In `{ A || B } → C`, both sequences must finish before `C`.
 
@@ -149,6 +149,6 @@ cmake --build "$work/framework"
 This compiles the controller and the role objects. It does not link TLS roles or run a benchmark; use `./bench.sh` for that.
 
 - [Controller](src/controller/main.cpp): expands run options into cases. The [case runner](src/controller/case_run.hpp) supervises the role pairs and collects samples from [verified evidence](src/controller/assessment.hpp).
-- [Scenario definitions](src/benchmark/scenario.hpp) and [role execution](src/role/trial.hpp): define the tasks and drive the TLS and application operations.
+- [Task definitions](src/benchmark/task.hpp) and [role execution](src/role/trial.hpp): define the tasks and drive the TLS and application operations.
 - [Measurement](src/measure/): captures role-local wall time and TLS transport calls. The [role publisher](src/role/publication.hpp) writes the evidence.
 - [Network](src/network/network.cpp): sets up the private veth path and checks applied impairments and sample-window counters.

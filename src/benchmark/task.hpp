@@ -6,27 +6,27 @@
 namespace turtle::submission {
 
 struct Case {
-  std::string auth, scenario, role;
-  std::string name() const { return auth + "-" + scenario + "-" + role; }
+  std::string auth, task, role;
+  std::string name() const { return auth + "-" + task + "-" + role; }
 };
 
 inline constexpr std::string_view cad = "ping", sad1 = "hello", sad2 = "pong";
 inline constexpr std::uint16_t benchmark_server_port = 4433;
 
-constexpr char scenario_id(std::string_view label) noexcept {
+constexpr char task_id(std::string_view label) noexcept {
   return label.size() == 2 && label.front() == 'S' &&
                  label.back() >= '0' && label.back() <= '4'
              ? label.back() : '\0';
 }
 
-struct ScenarioShape {
+struct TaskShape {
   bool request = false;
   bool greeting = false;
   bool reply = false;
 };
 
-constexpr ScenarioShape scenario_shape(char scenario) noexcept {
-  switch (scenario) {
+constexpr TaskShape task_shape(char task) noexcept {
+  switch (task) {
   case '1': return {.request = true};
   case '2': return {.greeting = true};
   case '3': return {.request = true, .reply = true};

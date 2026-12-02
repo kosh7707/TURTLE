@@ -1,6 +1,6 @@
 #pragma once
 
-#include "benchmark/scenario.hpp"
+#include "benchmark/task.hpp"
 
 #include <cstdint>
 #include <ctime>

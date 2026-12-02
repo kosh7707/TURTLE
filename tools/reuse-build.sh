@@ -42,7 +42,7 @@ bad() { echo "Incomplete, changed, or relocated submission build: $build (use a 
 case "$build" in *'
 '*) bad;; esac
 receipt=$build/reuse.sha256
-version=turtle-submission-reuse-v7
+version=turtle-submission-reuse-v8
 bins='bin/client bin/server runtime/turtle-submission-job'
 old_issuer=runtime/turtle-issue-test-leaves.sh
 if [ "$mode" != seal ]; then
@@ -50,10 +50,9 @@ if [ "$mode" != seal ]; then
         IFS= read -r recorded_version < "$receipt" || bad
     case $recorded_version in
         "$version") ;;
-        turtle-submission-reuse-v6)
-            # Verify the original receipt in full, including its unused issuer.
-            version=$recorded_version
-            bins="$bins $old_issuer";;
+        turtle-submission-reuse-v6|turtle-submission-reuse-v7)
+            echo "Build receipt predates the task schema: $build (run --build-only in a fresh job)" >&2
+            exit 2;;
         turtle-submission-reuse-v2|turtle-submission-reuse-v3)
             echo "Build receipt predates TLS profile sealing: $build (run --build-only in a fresh job)" >&2
             exit 2;;
@@ -66,9 +65,7 @@ if [ "$mode" != seal ]; then
         *) bad;;
     esac
 fi
-if [ "$version" != turtle-submission-reuse-v6 ]; then
-    [ ! -e "$build/$old_issuer" ] && [ ! -L "$build/$old_issuer" ] || bad
-fi
+[ ! -e "$build/$old_issuer" ] && [ ! -L "$build/$old_issuer" ] || bad
 for dir in runtime bin prefix; do
     [ -d "$build/$dir" ] && [ ! -L "$build/$dir" ] || bad
 done
