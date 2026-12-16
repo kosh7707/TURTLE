@@ -85,10 +85,11 @@ inline constexpr const char *profile_wire_fields[] = {
     "client_key_shares", "negotiated_group", "negotiated_suite", "hrr", "selected_psk", "offered_psk"};
 
 inline const char *check_profile(const Profile &wanted, const Record *client, const Record *server,
-                                 bool measure_server, bool mtls, ProfileObservation &found) {
+                                 bool measure_server, bool mtls, ProfileObservation &found,
+                                 bool wire_observed = true) {
   const auto *measured = measure_server ? server : client;
   const auto *peer = measure_server ? client : server;
-  if (measured) {
+  if (measured && wire_observed) {
     const auto &shares = measured->at("client_key_shares");
     if (valid_client_key_shares(shares))
       found.client_key_shares = shares;
@@ -121,13 +122,18 @@ inline const char *check_profile(const Profile &wanted, const Record *client, co
                 (server && server->at("peer_verified") == "1")))
     return "tls_profile_unexpected_client_auth";
 
-  if ((measured && (found.client_key_shares.empty() || !found.group || !found.suite ||
-                    !found.hrr.has_value() || !found.selected_psk.has_value() ||
-                    !found.offered_psk.has_value())) ||
+  const auto has_wire_fields = [](const Record *record) {
+    return record && std::any_of(std::begin(profile_wire_fields), std::end(profile_wire_fields),
+                                 [&](auto field) { return !record->at(field).empty(); });
+  };
+  if ((measured && (wire_observed
+                        ? (found.client_key_shares.empty() || !found.group || !found.suite ||
+                           !found.hrr.has_value() || !found.selected_psk.has_value() ||
+                           !found.offered_psk.has_value())
+                        : has_wire_fields(measured))) ||
       (client && !found.server_signature) ||
       (server && (mtls ? !found.client_signature : client_cert != "0" || !client_scheme.empty())) ||
-      (peer && std::any_of(std::begin(profile_wire_fields), std::end(profile_wire_fields),
-                           [&](auto field) { return !peer->at(field).empty(); }))) {
+      has_wire_fields(peer)) {
     found.status = ProfileStatus::unobserved;
     return "tls_profile_unobserved";
   }

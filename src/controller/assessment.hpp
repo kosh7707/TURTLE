@@ -207,10 +207,24 @@ inline std::optional<uint64_t> optional_clock(std::string_view raw) {
   return value;
 }
 
+inline bool transport_hooks_enabled() {
+  const char *setting = std::getenv("TURTLE_TRANSPORT_HOOKS");
+  return !setting || std::string_view(setting) != "off";
+}
+
 inline void assess_measurement(const Case &c, const Record &measured,
                                const fs::path &transport_path, const ApplicationWitness &app,
                                Result &result) {
-  evidence(measured.at("transport_status") == "complete", "continuous transport coverage not confirmed");
+  const bool hooks_on = transport_hooks_enabled();
+  if (hooks_on) {
+    evidence(measured.at("transport_status") == "complete", "continuous transport coverage not confirmed");
+  } else {
+    evidence(measured.at("transport_status") == "not_collected" &&
+                 !fs::exists(transport_path) &&
+                 std::all_of(std::begin(profile_wire_fields), std::end(profile_wire_fields),
+                             [&](auto field) { return measured.at(field).empty(); }),
+             "unexpected transport instrumentation when hooks are disabled");
+  }
   const auto task = task_id(c.task);
   evidence(task != '\0', "invalid measurement task");
   const auto expected_event = endpoint(task, c.role == "server");
@@ -236,6 +250,7 @@ inline void assess_measurement(const Case &c, const Record &measured,
              "application read witness does not match timing endpoint");
   }
   const bool needs_finished_receipt = expected_event == Endpoint::cf_transport_receive;
+  evidence(hooks_on || !needs_finished_receipt, "transport receipt endpoint requires transport hooks");
   const auto &record_end = measured.at("cf_record_end");
   uint64_t receipt_offset = 0;
   if (needs_finished_receipt && interval) {
@@ -245,11 +260,13 @@ inline void assess_measurement(const Case &c, const Record &measured,
     evidence(record_end.empty() && (!needs_finished_receipt || !end),
              "unexpected client Finished receipt evidence");
   }
-  // Only S0 requires positive sends and receives within the whole interval.
-  const auto receipt_time = check_transport(transport_path, receipt_offset,
-                                            task == '0' ? interval : std::nullopt);
-  if (interval && needs_finished_receipt)
-    evidence(receipt_time && receipt_time == interval->end, "client Finished record does not match transport return");
+  if (hooks_on) {
+    // Only S0 requires positive sends and receives within the whole interval.
+    const auto receipt_time = check_transport(transport_path, receipt_offset,
+                                              task == '0' ? interval : std::nullopt);
+    if (interval && needs_finished_receipt)
+      evidence(receipt_time && receipt_time == interval->end, "client Finished record does not match transport return");
+  }
 
   result.wall = interval;
   result.event = expected_event;
@@ -363,7 +380,8 @@ inline NativeErrorEvidence verify_native_error(const fs::path &dir, const std::s
       const auto &wall = row.at("wall_status"), &transport = row.at("transport_status");
       evidence(std::all_of(std::begin(downstream), std::end(downstream), blank) &&
                std::all_of(std::begin(profile_wire_fields), std::end(profile_wire_fields), blank) &&
-               ((wall == "unavailable" && transport == "incomplete") ||
+               ((wall == "unavailable" &&
+                 (transport == "incomplete" || (!transport_hooks_enabled() && transport == "not_collected"))) ||
                 (wall == "not_collected" && transport == "not_collected")),
                "direct TCP timeout contains post-connect evidence");
     }
@@ -442,8 +460,10 @@ inline Result assess(const Case &c, const fs::path &dir, const std::string &id,
   const auto *server_record = records[1] ? &records[1]->row : nullptr;
   const bool measure_server = c.role == "server";
   const bool mtls = c.auth == "mtls";
+  const bool hooks_on = transport_hooks_enabled();
   const auto profile_error = [&] {
-    return check_profile(profile, client_record, server_record, measure_server, mtls, result.profile);
+    return check_profile(profile, client_record, server_record, measure_server, mtls,
+                         result.profile, hooks_on);
   };
 
   // DONE declares that this role published its own complete evidence. In a

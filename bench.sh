@@ -28,7 +28,7 @@ default_output_dir() {
 }
 usage() {
     printf '%s\n' "Usage: $0 CREDENTIALS [--task S0|S1|S2|S3|S4|all] [--role client|server|both] [--auth server|mtls|both]" \
-        '       [--rtt-ms N] [--loss-pct N] [--warmups N] [--repetitions N] [--tcp-nodelay on|off]' \
+        '       [--rtt-ms N] [--loss-pct N] [--warmups N] [--repetitions N] [--tcp-nodelay on|off] [--transport-hooks on|off]' \
         '       [--timeout-ms N] [--max-consecutive-timeouts N]' \
         '       [--out NEW_DIRECTORY] [build options] [-- NATIVE_ARGS...]' \
         "       $0 --build-only [--out NEW_DIRECTORY | --resume PREVIOUS_OUTPUT] [build options] [-- NATIVE_ARGS...]" \
@@ -51,7 +51,7 @@ usage() {
 }
 case ${1-} in -h|--help) usage; exit 0;; esac
 role=client task=S3 auth=server warmups=5 repetitions=2 rtt=0 loss=0
-out= credentials= credential_option= resume= build_only= run_options= nodelay=on
+out= credentials= credential_option= resume= build_only= run_options= nodelay=on hooks=on
 run_from= use_option= timeout_ms= max_timeouts= group= signature= suite=
 unset TURTLE_GROUP_ID TURTLE_SIGNATURE_ID TURTLE_CIPHER_SUITE_ID
 bounded_count() {
@@ -112,13 +112,14 @@ while [ "$#" != 0 ]; do
     case $1 in
       --) shift; break;;
       --build-only) build_only=yes; shift; continue;;
-      --role|--task|--auth|--warmups|--repetitions|--credentials|--generate-credentials|--tcp-nodelay|--rtt-ms|--loss-pct|--timeout-ms|--max-consecutive-timeouts) run_options=yes;;
+      --role|--task|--auth|--warmups|--repetitions|--credentials|--generate-credentials|--tcp-nodelay|--transport-hooks|--rtt-ms|--loss-pct|--timeout-ms|--max-consecutive-timeouts) run_options=yes;;
     esac
     [ "$#" -ge 2 ] || { usage >&2; exit 2; }
     case $1 in
       --role) role=$2;; --task) task=$2;; --auth) auth=$2;;
       --warmups) warmups=$2;; --repetitions) repetitions=$2;; --out) out=$2;;
       --tcp-nodelay) nodelay=$2;;
+      --transport-hooks) hooks=$2;;
       --rtt-ms) rtt=$2;; --loss-pct) loss=$2;;
       --timeout-ms) timeout_ms=$(bounded_count "$1" "$2" 2147483647);;
       --max-consecutive-timeouts) max_timeouts=$(bounded_count "$1" "$2" 100000);;
@@ -141,6 +142,7 @@ case $role in client|server|both) ;; *) usage >&2; exit 2;; esac
 case $task in S[0-4]|all) ;; *) usage >&2; exit 2;; esac
 case $auth in server|mtls|both) ;; *) usage >&2; exit 2;; esac
 case $nodelay in on|off) ;; *) usage >&2; exit 2;; esac
+case $hooks in on|off) ;; *) usage >&2; exit 2;; esac
 for count in "$warmups" "$repetitions"; do
     case $count in ''|*[!0-9]*) usage >&2; exit 2;; esac
     [ "${#count}" -le 6 ] && [ "$count" -ge 1 ] && [ "$count" -le 100000 ] || { usage >&2; exit 2; }
@@ -180,6 +182,7 @@ run_locked() {
     destination=$3
     unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH LD_DEBUG LD_DEBUG_OUTPUT
     export TURTLE_TCP_NODELAY=$nodelay
+    export TURTLE_TRANSPORT_HOOKS=$hooks
     # Verify with trusted checkout code before handing this PID (and lock)
     # to a sealed binary. The checker owns hashing until it can exec.
     set -- "$role" "$task" "$auth" "$warmups" "$repetitions" "$credentials" "$rtt" "$loss"

@@ -242,6 +242,7 @@ turtle_tls *turtle_tls_setup(const turtle_tls_config *c, int fd) {
       !SSL_CTX_set_num_tickets(t->ctx, 0))
     return fail();
   SSL_CTX_set_session_cache_mode(t->ctx, SSL_SESS_CACHE_OFF);
+  SSL_CTX_set_mode(t->ctx, SSL_MODE_NO_AUTO_CHAIN);
   const char *group = group_name(c->group_id);
   const char *signature = signature_name(c->signature_scheme);
   const char *cipher = cipher_name(c->cipher_suite);

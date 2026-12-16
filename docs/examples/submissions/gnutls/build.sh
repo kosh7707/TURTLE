@@ -17,10 +17,25 @@ for option do
     esac
 done
 src=$(CDPATH='' cd -- ./gnutls && pwd -P)
-cd "$work"
+extra_args=
+if [ -d ./leancrypto ]; then
+    lc_src=$(CDPATH='' cd -- ./leancrypto && pwd -P)
+    meson setup "$work/lc-build" "$lc_src" \
+        --prefix="$prefix" --libdir=lib --buildtype=release \
+        -Ddefault_library=shared -Dtests=disabled
+    ninja -C "$work/lc-build" -j"$jobs"
+    DESTDIR= ninja -C "$work/lc-build" install
+    PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    LDFLAGS="-Wl,-rpath,$prefix/lib${LDFLAGS:+ $LDFLAGS}"
+    export PKG_CONFIG_PATH LDFLAGS
+    extra_args=--with-leancrypto
+fi
+mkdir -p -- "$work/gnutls-build"
+cd "$work/gnutls-build"
 "$src/configure" \
     --enable-shared --disable-static --disable-doc --disable-tools --disable-tests \
-    --disable-full-test-suite --disable-cxx --disable-nls --with-included-unistring "$@" \
+    --disable-full-test-suite --disable-cxx --disable-nls --with-included-unistring \
+    $extra_args "$@" \
     --prefix="$prefix" --libdir="$prefix/lib"
 make -j"$jobs"
 make DESTDIR= install

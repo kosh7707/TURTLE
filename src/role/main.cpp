@@ -217,10 +217,12 @@ struct Role {
   std::string ca, cert, key;
   std::uint16_t group, signature, suite;
   int nodelay;
+  bool hooks_enabled;
   std::optional<Fd> listening;
 
   NativeAttempt execute_tls(Trial<server> &trial, TransportTrace *trace,
-                            bool collect_receipt, const EvidenceFiles &files,
+                            bool collect_receipt, bool unsupported_without_hooks,
+                            const EvidenceFiles &files,
                             EvidenceWriter &writer) const {
     const turtle_tls_config cfg{server ? TURTLE_SERVER : TURTLE_CLIENT,
                                 mutual ? TURTLE_MUTUAL_AUTH : TURTLE_SERVER_AUTH,
@@ -237,6 +239,8 @@ struct Role {
       result.socket.tcp_nodelay = configure_tcp(fd.get(), nodelay);
       result.socket.local_port = socket_port(fd.get(), true);
       result.socket.remote_port = socket_port(fd.get(), false);
+      if (unsupported_without_hooks)
+        throw Outcome{AttemptStatus::unsupported, "transport_hooks_disabled"};
       const auto hooks = trace ? trace->hooks() : turtle_transport_hooks{};
       errno = 0;
       std::unique_ptr<turtle_tls, decltype(&turtle_tls_free)> tls(
@@ -284,11 +288,15 @@ struct Role {
     const auto boundary = endpoint(task, server);
     Interval interval(measured, boundary);
     Trial<server> trial(task, mutual, interval);
-    const bool collect_receipt = measured && boundary == Endpoint::cf_transport_receive;
+    const bool use_hooks = measured && hooks_enabled;
+    const bool unsupported_without_hooks =
+        measured && !hooks_enabled && boundary == Endpoint::cf_transport_receive;
+    const bool collect_receipt = use_hooks && boundary == Endpoint::cf_transport_receive;
     std::optional<TransportTrace> trace;
-    if (measured)
+    if (use_hooks)
       trace.emplace(collect_receipt ? &interval : nullptr, std::move(next_trace), server);
-    auto native = execute_tls(trial, trace ? &*trace : nullptr, collect_receipt, files, writer);
+    auto native = execute_tls(trial, trace ? &*trace : nullptr, collect_receipt,
+                              unsupported_without_hooks, files, writer);
     native.outcome = trial.final_outcome(native.outcome);
     if (collect_receipt && native.outcome.passed() && trial.receipt_session_proved())
       trace->prove_client_finished();
@@ -313,6 +321,9 @@ int run(int argc, char **argv) {
   const auto *setting = std::getenv("TURTLE_TCP_NODELAY");
   const string_view policy = setting ? setting : "on";
   require(policy == "on" || policy == "off", "invalid TCP_NODELAY setting");
+  const auto *hooks_setting = std::getenv("TURTLE_TRANSPORT_HOOKS");
+  const string_view hooks_policy = hooks_setting ? hooks_setting : "on";
+  require(hooks_policy == "on" || hooks_policy == "off", "invalid TURTLE_TRANSPORT_HOOKS setting");
   const string_view mode = argv[4], selected_task = argv[5], auth = argv[6];
   require(mode == "measured" || mode == "peer", "invalid measurement mode");
   const char task = task_id(selected_task);
@@ -331,7 +342,7 @@ int run(int argc, char **argv) {
   Role runner{address(argv[1], argv[2]), argv[3], mode == "measured", task,
               mutual, (credentials / "ca.crt").string(),
               server || mutual ? leaf(".crt") : "", server || mutual ? leaf(".key") : "",
-              group, signature, suite, policy == "on", std::nullopt};
+              group, signature, suite, policy == "on", hooks_policy == "on", std::nullopt};
   require(fs::is_directory(runner.output), "invalid evidence directory");
   if constexpr (server)
     runner.listening.emplace(listener(runner.target));

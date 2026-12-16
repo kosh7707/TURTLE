@@ -4,6 +4,7 @@
 #include <wolfssl/version.h>
 #include <wolfssl/wolfio.h>
 #include <wolfssl/wolfcrypt/asn.h>
+#include <wolfssl/wolfcrypt/oid_sum.h>
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -65,6 +66,7 @@ void turtle_tls_free(turtle_tls *tls) {
 static bool configure_profile(WOLFSSL *session, const turtle_tls_config *config) {
 #if defined(OPENSSL_EXTRA) && defined(HAVE_SUPPORTED_CURVES) && !defined(WOLFSSL_DUAL_ALG_CERTS)
     const char *signature = nullptr;
+    bool mldsa = false;
     switch (config->signature_scheme) {
 #ifndef HAVE_ECC_BRAINPOOL
     case 0x0403: signature = "ECDSA+SHA256"; break;
@@ -73,6 +75,13 @@ static bool configure_profile(WOLFSSL *session, const turtle_tls_config *config)
 #endif
     case 0x0807: signature = "ED25519"; break;
     case 0x0808: signature = "ED448"; break;
+#ifdef WOLFSSL_HAVE_MLDSA
+    case 0x0904:
+    case 0x0905:
+    case 0x0906:
+        mldsa = true;
+        break;
+#endif
     default: return false;
     }
     const char *cipher = nullptr;
@@ -89,7 +98,7 @@ static bool configure_profile(WOLFSSL *session, const turtle_tls_config *config)
     // set_groups lets wolfSSL generate the first share during the measured handshake.
     return (cipher == nullptr || wolfSSL_set_cipher_list(session, cipher) == WOLFSSL_SUCCESS) &&
            wolfSSL_set_groups(session, &group, 1) == WOLFSSL_SUCCESS &&
-           wolfSSL_set1_sigalgs_list(session, signature) == WOLFSSL_SUCCESS;
+           (mldsa || wolfSSL_set1_sigalgs_list(session, signature) == WOLFSSL_SUCCESS);
 #else
     (void)session;
     (void)config;
@@ -111,6 +120,11 @@ static uint16_t peer_signature_scheme(WOLFSSL *session, int &peer_cert_present) 
         return 0;
     }
     peer_cert_present = 1;
+#ifdef WOLFSSL_HAVE_MLDSA
+    if (type == CTC_ML_DSA_44) return 0x0904;
+    if (type == CTC_ML_DSA_65) return 0x0905;
+    if (type == CTC_ML_DSA_87) return 0x0906;
+#endif
     if (wolfSSL_get_peer_signature_nid(session, &hash) != WOLFSSL_SUCCESS)
         return 0;
 #ifdef HAVE_ED25519

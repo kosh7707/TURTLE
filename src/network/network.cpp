@@ -164,7 +164,7 @@ Network::Network(const std::filesystem::path &case_dir, double additional_rtt_ms
     run(stop, fd, {"tc", "qdisc", "add", "dev", device, "root", "handle", "1:", "netem",
              "limit", std::to_string(queue_limit), "delay",
              std::to_string(s.delay_ns) + "ns", "loss", "random", decimal(loss_pct) + "%"});
-    run(stop, fd, {"ip", "link", "set", "dev", device, "addrgenmode", "none", "up"});
+    run(stop, fd, {"ip", "link", "set", "dev", device, "gso_max_segs", "1", "addrgenmode", "none", "up"});
     // A private static link has no neighbor discovery workload; in particular,
     // the first ping must not measure ARP retries as if they were path RTT.
     run(stop, fd, {"ip", "-4", "neigh", "replace", addresses[1 - i], "lladdr",
@@ -178,7 +178,7 @@ Network::Network(const std::filesystem::path &case_dir, double additional_rtt_ms
     const int fd = s.ns[i].get();
     check(fstat(fd, &ns_info) == 0, "identify private network namespace");
     log << (i == 0 ? "client" : "server") << " net:[" << ns_info.st_ino
-        << "], TSO/GSO/GRO disabled\n"
+        << "], TSO/GSO/GRO disabled, gso_max_segs=1\n"
         << run(stop, fd, {"ip", "-d", "link", "show", "dev", device})
         << run(stop, fd, {"ip", "-4", "-o", "addr", "show", "dev", device})
         << run(stop, fd, {"ip", "-4", "neigh", "show", "dev", device});

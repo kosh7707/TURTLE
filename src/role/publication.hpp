@@ -76,6 +76,9 @@ inline void write_application(std::ostream &out, const AppLog &app) {
     } else {
       out << ",,,,";
     }
+    out << ',';
+    if (row.event_ns)
+      out << row.event_ns;
     out << '\n';
   }
 }

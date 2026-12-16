@@ -61,6 +61,7 @@ private:
     std::array<char, sad1.size()> data{};
     size_t size;
     ReadStamp read;
+    uint64_t event_ns;
   };
 
   std::array<Row, 64> rows_{};
@@ -68,7 +69,7 @@ private:
 
 public:
   bool add(const char *event, const char *message, string_view bytes,
-           ReadStamp read = {}) noexcept {
+           ReadStamp read = {}, uint64_t event_ns = 0) noexcept {
     if (count_ == rows_.size() || bytes.size() > rows_[0].data.size())
       return false;
     auto &row = rows_[count_++];
@@ -76,6 +77,7 @@ public:
     row.message = message;
     row.size = bytes.size();
     row.read = read;
+    row.event_ns = event_ns;
     if (row.size)
       std::memcpy(row.data.data(), bytes.data(), row.size);
     return true;
@@ -103,8 +105,8 @@ class Trial {
   std::optional<turtle_session_info> session_;
 
   void log(const char *event, const char *message = "", string_view data = {},
-           AppLog::ReadStamp read = {}) {
-    app_log_complete_ &= app_.add(event, message, data, read);
+           AppLog::ReadStamp read = {}, uint64_t event_ns = 0) {
+    app_log_complete_ &= app_.add(event, message, data, read, event_ns);
   }
 
   void begin() noexcept {
@@ -139,6 +141,9 @@ class Trial {
         : turtle_tls_connect(tls);
     if (end_ == Endpoint::handshake_complete && rc == TURTLE_TLS_OK)
       interval_.stop();
+    const uint64_t hs_ns = rc != TURTLE_TLS_OK || !interval_.measured() ? 0
+        : end_ == Endpoint::handshake_complete ? interval_.evidence().end
+        : monotonic_ns();
     accepting_session_ = accepting_greeting_ = false;
     if (client_finished)
       client_finished->accepting_client_finished(false);
@@ -146,7 +151,7 @@ class Trial {
     if (invalid_report_ || (greeting_accepted_ && greeting_accepted_ != sad1.size()))
       throw Outcome{AttemptStatus::failed, "invalid_bridge_report"};
     validate_session();
-    log("handshake_complete");
+    log("handshake_complete", "", {}, {}, hs_ns);
   }
 
   void send(turtle_tls *tls, string_view left, const char *message,
@@ -270,7 +275,8 @@ public:
       return;
     }
     t.greeting_accepted_ += size;
-    t.log("write_accepted", "SAD1", accepted);
+    t.log("write_accepted", "SAD1", accepted, {},
+          t.interval_.measured() ? monotonic_ns() : 0);
   }
 
   void run(turtle_tls *tls, TransportTrace *client_finished) {

@@ -2,6 +2,7 @@
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,12 @@
 #include <cstring>
 #include <new>
 #include <sys/socket.h>
+#include <sys/uio.h>
+
+static_assert(sizeof(giovec_t) == sizeof(iovec) &&
+                  offsetof(giovec_t, iov_base) == offsetof(iovec, iov_base) &&
+                  offsetof(giovec_t, iov_len) == offsetof(iovec, iov_len),
+              "giovec_t must match POSIX struct iovec");
 
 struct turtle_tls {
     gnutls_certificate_credentials_t credentials = nullptr;
@@ -21,9 +28,67 @@ struct turtle_tls {
     bool client = false;
     bool client_complete = false;
     void *context = nullptr;
+    uint64_t received = 0, record_end = 0, finished_end = 0;
+    size_t hdr_have = 0, body_left = 0;
+    unsigned char hdr[5]{};
+    bool protected_record = false, framing_ok = true;
+    unsigned char tx_scratch[65536]{};
     decltype(turtle_tls_config::report_session) report_session = nullptr;
     decltype(turtle_tls_config::greeting_written) greeting_written = nullptr;
 };
+
+static void observe_inbound(turtle_tls *tls, const unsigned char *p, size_t n) {
+    if (!tls->framing_ok || tls->finished_end || n > UINT64_MAX - tls->received) {
+        tls->framing_ok = false;
+        return;
+    }
+    while (n) {
+        if (!tls->body_left) {
+            while (n && tls->hdr_have < 5) {
+                tls->hdr[tls->hdr_have++] = *p++;
+                --n;
+                ++tls->received;
+            }
+            if (tls->hdr_have < 5)
+                return;
+            tls->hdr_have = 0;
+            const size_t len = (static_cast<size_t>(tls->hdr[3]) << 8) | tls->hdr[4];
+            const bool protected_rec = tls->hdr[0] == 23;
+            const bool valid = tls->hdr[1] == 3 &&
+                (protected_rec
+                     ? tls->hdr[2] == 3 && len >= 9 && len <= (1u << 14) + 256
+                     : tls->hdr[0] >= 20 && tls->hdr[0] <= 22 &&
+                       tls->hdr[2] >= 1 && tls->hdr[2] <= 3 && len && len <= (1u << 14));
+            if (!valid) {
+                tls->framing_ok = false;
+                return;
+            }
+            tls->protected_record = protected_rec;
+            tls->body_left = len;
+        }
+        const size_t step = n < tls->body_left ? n : tls->body_left;
+        p += step;
+        n -= step;
+        tls->received += step;
+        tls->body_left -= step;
+        if (!tls->body_left && tls->protected_record)
+            tls->record_end = tls->received;
+    }
+}
+
+static int on_handshake_msg(gnutls_session_t session, unsigned int htype,
+                            unsigned when, unsigned int incoming,
+                            const gnutls_datum_t *) {
+    auto *tls = static_cast<turtle_tls *>(gnutls_transport_get_ptr(session));
+    if (!tls || !incoming || when != GNUTLS_HOOK_PRE || htype != GNUTLS_HANDSHAKE_FINISHED)
+        return 0;
+    if (!tls->framing_ok || tls->finished_end || tls->body_left || tls->hdr_have ||
+        !tls->record_end || tls->record_end != tls->received)
+        tls->framing_ok = false;
+    else
+        tls->finished_end = tls->record_end;
+    return 0;
+}
 
 static ssize_t receive(gnutls_transport_ptr_t context, void *bytes, size_t len) {
     auto *tls = static_cast<turtle_tls *>(context);
@@ -32,19 +97,58 @@ static ssize_t receive(gnutls_transport_ptr_t context, void *bytes, size_t len) 
     do {
         h.transfer_begin(h.context, 0, len);
         n = recv(tls->fd, bytes, len, 0);
+        const int saved_errno = errno;
         h.transfer_end(h.context, 0, len, n, static_cast<unsigned char *>(bytes));
+        if (n > 0 && h.client_finished_record)
+            observe_inbound(tls, static_cast<const unsigned char *>(bytes), static_cast<size_t>(n));
+        errno = saved_errno;
     } while (n < 0 && errno == EINTR);
     return n;
 }
 
-static ssize_t transmit(gnutls_transport_ptr_t context, const void *bytes, size_t len) {
+static ssize_t transmit_vec(gnutls_transport_ptr_t context, const giovec_t *iov, int iovcnt) {
     auto *tls = static_cast<turtle_tls *>(context);
     const auto &h = tls->hooks;
+    if (iovcnt < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t requested = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len > SIZE_MAX - requested) {
+            h.coverage(h.context, -1);
+            errno = EOVERFLOW;
+            return -1;
+        }
+        requested += iov[i].iov_len;
+    }
+    msghdr msg{};
+    msg.msg_iov = reinterpret_cast<iovec *>(const_cast<giovec_t *>(iov));
+    msg.msg_iovlen = static_cast<size_t>(iovcnt);
     ssize_t n;
     do {
-        h.transfer_begin(h.context, 1, len);
-        n = send(tls->fd, bytes, len, MSG_NOSIGNAL);
-        h.transfer_end(h.context, 1, len, n, static_cast<const unsigned char *>(bytes));
+        h.transfer_begin(h.context, 1, requested);
+        n = sendmsg(tls->fd, &msg, MSG_NOSIGNAL);
+        const int saved_errno = errno;
+        if (n > 0) {
+            const auto sent = static_cast<size_t>(n);
+            if (sent > sizeof(tls->tx_scratch)) {
+                h.coverage(h.context, -1);
+                errno = saved_errno;
+                return n;
+            }
+            size_t left = sent, copied = 0;
+            for (int i = 0; i < iovcnt && left > 0; ++i) {
+                const size_t chunk = iov[i].iov_len < left ? iov[i].iov_len : left;
+                if (chunk) {
+                    std::memcpy(tls->tx_scratch + copied, iov[i].iov_base, chunk);
+                    copied += chunk;
+                    left -= chunk;
+                }
+            }
+        }
+        h.transfer_end(h.context, 1, requested, n, n > 0 ? tls->tx_scratch : nullptr);
+        errno = saved_errno;
     } while (n < 0 && errno == EINTR);
     return n;
 }
@@ -58,8 +162,15 @@ static ssize_t plain_receive(gnutls_transport_ptr_t context, void *bytes, size_t
     return recv(static_cast<turtle_tls *>(context)->fd, bytes, len, 0);
 }
 
-static ssize_t plain_transmit(gnutls_transport_ptr_t context, const void *bytes, size_t len) {
-    return send(static_cast<turtle_tls *>(context)->fd, bytes, len, MSG_NOSIGNAL);
+static ssize_t plain_transmit_vec(gnutls_transport_ptr_t context, const giovec_t *iov, int iovcnt) {
+    if (iovcnt < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    msghdr msg{};
+    msg.msg_iov = reinterpret_cast<iovec *>(const_cast<giovec_t *>(iov));
+    msg.msg_iovlen = static_cast<size_t>(iovcnt);
+    return sendmsg(static_cast<turtle_tls *>(context)->fd, &msg, MSG_NOSIGNAL);
 }
 
 struct Library {
@@ -224,13 +335,20 @@ turtle_status turtle_tls_set_hooks(turtle_tls *tls, const turtle_transport_hooks
     if (tls->hooks.coverage)
         tls->hooks.coverage(tls->hooks.context, 0);
     tls->hooks = hooks ? *hooks : turtle_transport_hooks{};
+    tls->received = tls->record_end = tls->finished_end = 0;
+    tls->hdr_have = tls->body_left = 0;
+    tls->protected_record = false;
+    tls->framing_ok = true;
     for (auto session : {tls->session, tls->early}) {
         if (!session)
             continue;
         gnutls_transport_set_ptr(session, tls);
         gnutls_transport_set_pull_function(session, hooks ? receive : plain_receive);
-        gnutls_transport_set_push_function(session, hooks ? transmit : plain_transmit);
+        gnutls_transport_set_vec_push_function(session, hooks ? transmit_vec : plain_transmit_vec);
         gnutls_transport_set_pull_timeout_function(session, wait_readable);
+        gnutls_handshake_set_hook_function(
+            session, GNUTLS_HANDSHAKE_FINISHED, GNUTLS_HOOK_PRE,
+            (hooks && hooks->client_finished_record && !tls->client) ? on_handshake_msg : nullptr);
     }
     if (hooks)
         hooks->coverage(hooks->context, 1);
@@ -257,6 +375,8 @@ static turtle_status session_facts(turtle_tls *tls) {
                           gnutls_session_get_verify_cert_status(tls->session) == 0;
     if (!v13 || resumed || early || (tls->peer && !verified))
         return TURTLE_TLS_ERROR;
+    if (tls->hooks.client_finished_record && tls->framing_ok && tls->finished_end)
+        tls->hooks.client_finished_record(tls->hooks.context, tls->finished_end);
     if (tls->report_session) {
         uint16_t peer_scheme = 0;
         if (verified) {
