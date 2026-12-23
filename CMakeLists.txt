@@ -31,6 +31,13 @@ add_executable(turtle-submission-job src/controller/main.cpp src/network/network
 target_include_directories(turtle-submission-job PRIVATE src)
 target_compile_options(turtle-submission-job PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(turtle-decompose src/controller/decompose_main.cpp)
+target_include_directories(turtle-decompose PRIVATE src)
+target_compile_options(turtle-decompose PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(turtle-fault-source src/controller/fault_source_main.cpp)
+target_compile_options(turtle-fault-source PRIVATE -Wall -Wextra -Wpedantic)
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     option(BUILD_TESTING "Build the TURTLE tests" OFF)
     if(BUILD_TESTING)

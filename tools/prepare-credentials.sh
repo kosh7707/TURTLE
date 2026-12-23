@@ -5,17 +5,17 @@ umask 077
 
 usage() {
     cat <<'EOF'
-Usage: prepare-credentials.sh --out NEW_DIR --generate
+Usage: prepare-credentials.sh --out NEW_DIR --generate [--algorithm p256|mldsa65]
        prepare-credentials.sh --out NEW_DIR --ca FILE
            (--server-cert FILE --server-key FILE | --generate-server)
            [--client-cert FILE --client-key FILE | --generate-client]
-           [--ca-key FILE]
+           [--ca-key FILE] [--algorithm p256|mldsa65]
        prepare-credentials.sh --check-out NEW_DIR [RESERVED_DIR ...]
 
 --generate creates a disposable CA and both role credentials.
 --generate-server / --generate-client require the supplied test CA's
-unencrypted signing key (--ca-key). All generated certificates use
-P-256 and last two days. Supplied credentials are linked, not copied.
+unencrypted signing key (--ca-key). Generated certificates use ECDSA P-256
+by default (or ML-DSA-65 when --algorithm mldsa65 is passed) and last two days. Supplied credentials are linked, not copied.
 --check-out prints a free destination without writing anything. The
 destination must not overlap any reserved directory.
 EOF
@@ -59,12 +59,12 @@ case ${1-} in
         exit;;
 esac
 out= ca= ca_key= server_cert= server_key= client_cert= client_key=
-generate= generate_server= generate_client= seen=
+generate= generate_server= generate_client= algorithm=p256 seen=
 while [ "$#" -gt 0 ]; do
     case $1 in
         --generate|--generate-server|--generate-client) value=yes; step=1;;
-        --out|--ca|--ca-key|--server-cert|--server-key|--client-cert|--client-key)
-            [ -n "${2-}" ] || fail "$1 needs a path"
+        --out|--ca|--ca-key|--server-cert|--server-key|--client-cert|--client-key|--algorithm)
+            [ -n "${2-}" ] || fail "$1 needs a value"
             value=$2; step=2;;
         *) fail "unknown option: $1 (see --help)";;
     esac
@@ -81,6 +81,8 @@ while [ "$#" -gt 0 ]; do
         --generate) generate=$value;;
         --generate-server) generate_server=$value;;
         --generate-client) generate_client=$value;;
+        --algorithm)
+            case $value in p256|mldsa65) algorithm=$value;; *) fail 'unsupported --algorithm (expected p256 or mldsa65)';; esac;;
     esac
     shift "$step"
 done
@@ -146,9 +148,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+if [ "$algorithm" = mldsa65 ]; then
+    set_key_args() { printf '%s\n' -newkey mldsa65; }
+else
+    set_key_args() { printf '%s\n' -newkey ec -pkeyopt ec_paramgen_curve:P-256; }
+fi
 if [ -n "$generate" ]; then
     ca_key=$stage/ca.key
-    openssl_run req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 2 \
+    # shellcheck disable=SC2046
+    openssl_run req -x509 $(set_key_args) -noenc -days 2 \
         -config /dev/null -subj '/CN=TURTLE test CA' -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
         -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$ca_key" -out "$stage/ca.crt"
 else
@@ -158,7 +166,8 @@ prepare_role() {
     role=$1 gen=$2 cert=$3 key=$4 subject=$5
     if [ -n "$gen" ]; then
         serial=$("$ossl" rand -hex 16) || fail 'OpenSSL failed to generate a certificate serial'
-        openssl_run req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -config /dev/null \
+        # shellcheck disable=SC2046
+        openssl_run req -new $(set_key_args) -noenc -config /dev/null \
             -subj "/CN=$subject" -keyout "$stage/$role.key" -out "$stage/leaf.csr"
         {
             echo 'basicConstraints=critical,CA:FALSE'

@@ -67,6 +67,30 @@ Probe probe(Stop stop, int ns, const char *remote, double rtt_ms, std::ostream &
   return parse_probe(result.code, result.output);
 }
 
+unsigned requested_initcwnd() {
+  const char *raw = std::getenv("TURTLE_INITCWND");
+  if (!raw || !*raw)
+    return 10;
+  unsigned value = 0;
+  const auto *end = raw + std::strlen(raw);
+  const auto [ptr, err] = std::from_chars(raw, end, value);
+  require(err == std::errc{} && ptr == end && value >= 1 && value <= 1000,
+          "invalid TURTLE_INITCWND (expected integer 1..1000)");
+  return value;
+}
+
+std::optional<unsigned> requested_pcap_snaplen() {
+  const char *raw = std::getenv("TURTLE_PCAP_SNAPLEN");
+  if (!raw || !*raw)
+    return std::nullopt;
+  unsigned value = 0;
+  const auto *end = raw + std::strlen(raw);
+  const auto [ptr, err] = std::from_chars(raw, end, value);
+  require(err == std::errc{} && ptr == end && value <= 65535,
+          "invalid TURTLE_PCAP_SNAPLEN (expected integer 0..65535)");
+  return value;
+}
+
 } // namespace
 
 struct Network::State {
@@ -78,9 +102,13 @@ struct Network::State {
   std::array<Qdisc, 2> applied{}, before{}, after{};
   std::array<Probe, 2> probes{};
   CounterStatus counter_status = CounterStatus::not_started;
+  unsigned initcwnd = 10;
+  std::optional<unsigned> pcap_snaplen;
+  pid_t pcap_pid = -1;
 
   State(const std::filesystem::path &path, double rtt, double loss, Stop cancel)
-      : dir(path), requested_rtt_ms(rtt), requested_loss_pct(loss), stop(cancel) {
+      : dir(path), requested_rtt_ms(rtt), requested_loss_pct(loss), stop(cancel),
+        initcwnd(requested_initcwnd()), pcap_snaplen(requested_pcap_snaplen()) {
     require(std::isfinite(rtt) && rtt >= 0 && rtt <= 10000,
             "additional RTT must be between 0 and 10000 ms");
     require(std::isfinite(loss) && loss >= 0 && loss <= 100,
@@ -88,6 +116,81 @@ struct Network::State {
     delay_ns = std::llround(rtt * 500000.0);
     ns[0] = new_namespace(stop);
     ns[1] = new_namespace(stop);
+  }
+
+  ~State() { stop_pcap(true); }
+
+  void start_pcap() {
+    if (!pcap_snaplen || pcap_pid > 0)
+      return;
+    const auto pcap_file = (dir / "turt0.pcap").string();
+    const auto log_file = dir / "tcpdump.log";
+    const auto snap = std::to_string(*pcap_snaplen);
+    const auto owner = getpid();
+    const int log_fd = open(log_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    check(log_fd >= 0, "open tcpdump log");
+    Fd err_out(log_fd);
+    const pid_t pid = fork();
+    check(pid >= 0, "fork tcpdump helper");
+    if (pid == 0) {
+      if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != owner)
+        _exit(125);
+      signal(SIGTERM, SIG_DFL);
+      signal(SIGINT, SIG_DFL);
+      const int devnull = open("/dev/null", O_RDWR);
+      if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0 || dup2(devnull, STDOUT_FILENO) < 0 ||
+          dup2(err_out.get(), STDERR_FILENO) < 0)
+        _exit(125);
+      if (devnull > 2)
+        close(devnull);
+      try {
+        enter_namespace(ns[0].get());
+      } catch (...) {
+        _exit(125);
+      }
+      setenv("LC_ALL", "C", 1);
+      setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+      execlp("tcpdump", "tcpdump", "-i", device, "--immediate-mode", "-nn", "-U",
+             "-s", snap.c_str(), "-Z", "root", "-w", pcap_file.c_str(),
+             static_cast<char *>(nullptr));
+      _exit(125);
+    }
+    pcap_pid = pid;
+    err_out.reset();
+    const auto deadline = Clock::now() + 5s;
+    for (;;) {
+      int status = 0;
+      const auto w = waitpid(pcap_pid, &status, WNOHANG);
+      require(w == 0, "tcpdump exited before listening on turt0");
+      std::ifstream in(log_file);
+      std::ostringstream text;
+      text << in.rdbuf();
+      if (text.str().find("listening on") != std::string::npos)
+        return;
+      require(Clock::now() < deadline, "timed out waiting for tcpdump startup");
+      std::this_thread::sleep_for(15ms);
+    }
+  }
+
+  void stop_pcap(bool force = false) noexcept {
+    if (pcap_pid <= 0)
+      return;
+    if (!force)
+      std::this_thread::sleep_for(120ms);
+    kill(pcap_pid, force ? SIGKILL : SIGINT);
+    const auto deadline = Clock::now() + 3s;
+    int status = 0;
+    while (Clock::now() < deadline) {
+      const auto w = waitpid(pcap_pid, &status, WNOHANG);
+      if (w == pcap_pid || (w < 0 && errno == ECHILD)) {
+        pcap_pid = -1;
+        return;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    kill(pcap_pid, SIGKILL);
+    while (waitpid(pcap_pid, &status, 0) < 0 && errno == EINTR) {}
+    pcap_pid = -1;
   }
 
   std::array<Qdisc, 2> readback() const {
@@ -159,12 +262,16 @@ Network::Network(const std::filesystem::path &case_dir, double additional_rtt_ms
   const std::array macs{prepare_device(stop, client), prepare_device(stop, server)};
   for (unsigned i = 0; i < s.ns.size(); ++i) {
     const int fd = s.ns[i].get();
+    run(stop, fd, {"sysctl", "-q", "-w", "net.ipv4.tcp_no_metrics_save=1"});
     run(stop, fd, {"ip", "-4", "addr", "add", std::string(addresses[i]) + "/30",
                    "dev", device});
     run(stop, fd, {"tc", "qdisc", "add", "dev", device, "root", "handle", "1:", "netem",
              "limit", std::to_string(queue_limit), "delay",
              std::to_string(s.delay_ns) + "ns", "loss", "random", decimal(loss_pct) + "%"});
     run(stop, fd, {"ip", "link", "set", "dev", device, "gso_max_segs", "1", "addrgenmode", "none", "up"});
+    run(stop, fd, {"ip", "-4", "route", "change", "192.0.2.0/30", "dev", device,
+                   "proto", "kernel", "scope", "link", "src", addresses[i],
+                   "initcwnd", std::to_string(s.initcwnd)});
     // A private static link has no neighbor discovery workload; in particular,
     // the first ping must not measure ARP retries as if they were path RTT.
     run(stop, fd, {"ip", "-4", "neigh", "replace", addresses[1 - i], "lladdr",
@@ -177,10 +284,15 @@ Network::Network(const std::filesystem::path &case_dir, double additional_rtt_ms
     struct stat ns_info{};
     const int fd = s.ns[i].get();
     check(fstat(fd, &ns_info) == 0, "identify private network namespace");
+    const auto routes = run(stop, fd, {"ip", "-4", "route", "show", "dev", device});
+    require(routes.find("initcwnd " + std::to_string(s.initcwnd)) != std::string::npos,
+            "route initcwnd readback mismatch");
     log << (i == 0 ? "client" : "server") << " net:[" << ns_info.st_ino
-        << "], TSO/GSO/GRO disabled, gso_max_segs=1\n"
+        << "], TSO/GSO/GRO disabled, gso_max_segs=1, tcp_no_metrics_save=1, initcwnd="
+        << s.initcwnd << "\n"
         << run(stop, fd, {"ip", "-d", "link", "show", "dev", device})
         << run(stop, fd, {"ip", "-4", "-o", "addr", "show", "dev", device})
+        << routes
         << run(stop, fd, {"ip", "-4", "neigh", "show", "dev", device});
   }
   for (unsigned i = 0; i < s.ns.size(); ++i)
@@ -212,8 +324,10 @@ WindowStart Network::begin_samples() {
   require(s.counter_status == CounterStatus::not_started, "sample window already started");
   try {
     s.before = s.drain();
+    s.start_pcap();
     s.counter_status = CounterStatus::incomplete;
   } catch (const std::runtime_error &e) {
+    s.stop_pcap(true);
     s.log(e.what());
     s.counter_status = CounterStatus::start_snapshot_failed;
   }
@@ -226,6 +340,7 @@ WindowVerdict Network::finish_samples() {
   if (s.counter_status == CounterStatus::incomplete) {
     try {
       s.after = s.drain();
+      s.stop_pcap(false);
       s.counter_status = CounterStatus::available;
       for (unsigned i = 0; i < s.ns.size(); ++i) {
         if (s.after[i].sent < s.before[i].sent || s.after[i].drops < s.before[i].drops) {
@@ -234,6 +349,7 @@ WindowVerdict Network::finish_samples() {
         }
       }
     } catch (const std::runtime_error &e) {
+      s.stop_pcap(true);
       s.log(e.what());
       s.counter_status = CounterStatus::end_snapshot_failed;
     }

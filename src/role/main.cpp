@@ -103,15 +103,18 @@ int configure_tcp(int fd, int requested) {
   return effective;
 }
 
+enum class TransportCleanliness { clean, setup_retransmitted };
+
 // TCP preparation is outside the timer. A bridge must not use the connected
-// descriptor to move TLS work into setup or hook installation. Inspect both
-// roles before either is allowed to enter its first timed TLS operation.
-void check_unused_transport(int fd) {
+// descriptor to move TLS work into setup or hook installation, and connections
+// whose TCP 3-way handshake suffered SYN/SYN-ACK retransmissions (collapsing
+// initial snd_cwnd) must be excluded before t = 0.
+TransportCleanliness check_unused_transport(int fd) {
   tcp_info info{};
   socklen_t size = sizeof info;
   int pending = -1;
   if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size) != 0 ||
-      size < offsetof(tcp_info, tcpi_data_segs_out) + sizeof info.tcpi_data_segs_out ||
+      size < offsetof(tcp_info, tcpi_total_retrans) + sizeof info.tcpi_total_retrans ||
       ioctl(fd, TIOCOUTQ, &pending) != 0)
     throw Outcome{AttemptStatus::unavailable, "cannot_verify_clean_transport"};
   // Linux can count the peer's FIN as one received byte without a data segment.
@@ -122,6 +125,9 @@ void check_unused_transport(int fd) {
   if (info.tcpi_data_segs_in || info.tcpi_data_segs_out ||
       (info.tcpi_bytes_received && !fin_only) || pending)
     throw Outcome{AttemptStatus::failed, "payload_before_first_tls_call"};
+  if (info.tcpi_total_retrans != 0)
+    return TransportCleanliness::setup_retransmitted;
+  return TransportCleanliness::clean;
 }
 
 unsigned socket_port(int fd, bool local) {
@@ -252,13 +258,18 @@ struct Role {
 
       TransportBinding binding(tls.get());
       binding.attach(trace, hooks);
-      check_unused_transport(fd.get());
-      response(ControlReply::armed);
+      const auto cleanliness = check_unused_transport(fd.get());
+      response(cleanliness == TransportCleanliness::clean ? ControlReply::armed
+                                                          : ControlReply::setup_retry);
       const auto go = command();
       try {
-        if (go == "GO")
+        if (go == "GO") {
+          if (cleanliness != TransportCleanliness::clean)
+            throw Outcome{AttemptStatus::unavailable, "tcp_setup_retransmitted"};
           trial.run(tls.get(), collect_receipt ? trace : nullptr);
-        else if (go == "ABORT" || go == "QUIT") {
+        } else if (go == "ABORT_SETUP") {
+          result.outcome = {AttemptStatus::unavailable, "tcp_setup_retransmitted"};
+        } else if (go == "ABORT" || go == "QUIT") {
           result.keep_running = go != "QUIT";
           result.outcome = {AttemptStatus::aborted, "controller_abort"};
         } else

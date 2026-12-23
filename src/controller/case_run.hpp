@@ -37,7 +37,7 @@ class CaseRunner {
   struct Attempt {
     AttemptState disposition = AttemptState::passed;
     std::string reason;
-    bool pair_reusable = true, retryable = false;
+    bool pair_reusable = true, retryable = false, setup_retry = false;
 
     bool passed() const noexcept { return disposition == AttemptState::passed; }
   };
@@ -133,8 +133,10 @@ class CaseRunner {
     // independently proved native or evidence failures.
     const auto disposition = row.terminal_evidence_fault ? AttemptState::insufficient_evidence
                                                          : native_disposition.value_or(row.state);
+    const bool setup_retry = report.setup_retry && reusable &&
+                             disposition == AttemptState::insufficient_evidence && !control_fault;
     Attempt outcome{disposition, row.reason, reusable,
-                    disposition == AttemptState::timeout && !control_fault};
+                    disposition == AttemptState::timeout && !control_fault, setup_retry};
     rows.append({purpose, index, id, pids[0], pids[1], std::move(row)});
     return outcome;
   }
@@ -152,8 +154,21 @@ class CaseRunner {
 
     auto &last = outcome.last;
     try {
-      for (uint64_t i = 1; i <= options_.repetitions - summary.accepted && last.passed(); ++i)
-        last = attempt(c, dir, rows, client, server, Purpose::sample, summary.attempted + i);
+      const uint64_t target = options_.repetitions - summary.accepted;
+      uint64_t accepted_here = 0, attempted_here = 0;
+      unsigned consecutive_setup_retries = 0;
+      while (accepted_here < target) {
+        ++attempted_here;
+        last = attempt(c, dir, rows, client, server, Purpose::sample, summary.attempted + attempted_here);
+        if (last.passed()) {
+          ++accepted_here;
+          consecutive_setup_retries = 0;
+          continue;
+        }
+        if (last.setup_retry && ++consecutive_setup_retries < 100)
+          continue;
+        break;
+      }
     } catch (const std::exception &e) {
       outcome.runtime_fault = std::string("attempt execution: ") + e.what();
       client.terminate();
@@ -193,8 +208,21 @@ class CaseRunner {
         RoleProcess client(link, false, args(false, c, dir), dir / "client.stderr");
         client.expect(ControlReply::ready, startup_deadline());
 
-        for (unsigned i = 1; i <= options_.warmups && last.passed(); ++i)
-          last = attempt(c, dir, rows, client, server, Purpose::warmup, summary.attempted_warmups + i);
+        unsigned completed_warmups = 0, consecutive_warmup_retries = 0;
+        uint64_t attempted_warmups_here = 0;
+        while (completed_warmups < options_.warmups) {
+          ++attempted_warmups_here;
+          last = attempt(c, dir, rows, client, server, Purpose::warmup,
+                         summary.attempted_warmups + attempted_warmups_here);
+          if (last.passed()) {
+            ++completed_warmups;
+            consecutive_warmup_retries = 0;
+            continue;
+          }
+          if (last.setup_retry && ++consecutive_warmup_retries < 100)
+            continue;
+          break;
+        }
         check_stop();
         if (last.passed()) {
           auto window_error = collect_samples(link, c, dir, rows, client, server, summary, outcome);

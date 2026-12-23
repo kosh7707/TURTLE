@@ -27,9 +27,10 @@ class Exchange {
       const auto reply = parse_reply(word);
       if (early_terminal(side, reply))
         return false;
-      if (reply != ControlReply::armed || report_.armed[side])
+      if ((reply != ControlReply::armed && reply != ControlReply::setup_retry) || report_.armed[side])
         throw std::runtime_error("invalid preparation reply");
       report_.armed[side] = true;
+      report_.setup_retry |= (reply == ControlReply::setup_retry);
       // Do not stop reading this role while its peer is still preparing.
       pending[side] = roles[side];
     }
@@ -95,6 +96,12 @@ public:
     client.send("RUN " + id, until);
     if (!await_armed(roles, until) || !ready_to_release(roles))
       return;
+    if (report_.setup_retry) {
+      server.send("ABORT_SETUP", until);
+      client.send("ABORT_SETUP", until);
+      await_terminal(roles, until, confirm_native_error);
+      return;
+    }
 
     server.send("GO", until);
     // Only the client is still waiting for release. The server may already

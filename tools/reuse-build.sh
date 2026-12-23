@@ -191,8 +191,12 @@ if [ "$mode" = run ]; then
     unshare=$(PATH=$tool_path command -v unshare)
     area=$1; destination=$2; shift 2
     if [ -n "$generate" ]; then
-        [ "$(sed -n '2p' "$build/tls-profile")" = 1027 ] ||
-            { echo 'Test credentials require a build with the ECDSA P-256 signature (1027).' >&2; exit 2; }
+        sig_id=$(sed -n '2p' "$build/tls-profile")
+        case $sig_id in
+            1027) cred_alg=p256;;
+            2309) cred_alg=mldsa65;;
+            *) echo 'Test credentials require a build with ECDSA P-256 (1027) or ML-DSA-65 (2309).' >&2; exit 2;;
+        esac
         helpers=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
         target=$("$helpers/prepare-credentials.sh" --check-out "$6" "$helpers/.." "${build%/*}" "$destination")
         [ "$target" = "$6" ] || { echo 'Expected an absolute canonical credentials destination.' >&2; exit 2; }
@@ -202,7 +206,7 @@ if [ "$mode" = run ]; then
         mkdir -p -- "${parent:-/}"
         signing=$(mktemp -d -- "$parent/.turtle-signing.XXXXXXXX")
         check_stop
-        setsid "$helpers/prepare-credentials.sh" --out "$signing/set" --generate >/dev/null &
+        setsid "$helpers/prepare-credentials.sh" --out "$signing/set" --generate --algorithm "$cred_alg" >/dev/null &
         reader=$!
         wait_worker "$reader"
         mv -T -n -- "$signing/set" "$target"

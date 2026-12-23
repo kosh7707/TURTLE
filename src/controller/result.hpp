@@ -21,6 +21,7 @@ struct NativeErrorEvidence {
 struct ExchangeReport {
   std::array<ControlReply, 2> terminal{ControlReply::absent, ControlReply::absent};
   bool released = false;
+  bool setup_retry = false;
   std::array<bool, 2> armed{};
   std::array<std::optional<NativeErrorEvidence>, 2> native{};
 
@@ -28,7 +29,7 @@ struct ExchangeReport {
     return terminal[0] == reply || terminal[1] == reply;
   }
   bool synchronized() const noexcept {
-    return released && !received(ControlReply::absent);
+    return (released || setup_retry) && !received(ControlReply::absent);
   }
 };
 

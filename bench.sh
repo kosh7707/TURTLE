@@ -29,7 +29,7 @@ default_output_dir() {
 usage() {
     printf '%s\n' "Usage: $0 CREDENTIALS [--task S0|S1|S2|S3|S4|all] [--role client|server|both] [--auth server|mtls|both]" \
         '       [--rtt-ms N] [--loss-pct N] [--warmups N] [--repetitions N] [--tcp-nodelay on|off] [--transport-hooks on|off]' \
-        '       [--timeout-ms N] [--max-consecutive-timeouts N]' \
+        '       [--initcwnd N] [--pcap-snaplen N] [--timeout-ms N] [--max-consecutive-timeouts N]' \
         '       [--out NEW_DIRECTORY] [build options] [-- NATIVE_ARGS...]' \
         "       $0 --build-only [--out NEW_DIRECTORY | --resume PREVIOUS_OUTPUT] [build options] [-- NATIVE_ARGS...]" \
         "       $0 --run-from BUILD_JOB CREDENTIALS [--out NEW_RUN] [run options]" \
@@ -51,7 +51,7 @@ usage() {
 }
 case ${1-} in -h|--help) usage; exit 0;; esac
 role=client task=S3 auth=server warmups=5 repetitions=2 rtt=0 loss=0
-out= credentials= credential_option= resume= build_only= run_options= nodelay=on hooks=on
+out= credentials= credential_option= resume= build_only= run_options= nodelay=on hooks=on initcwnd=10 pcap_snaplen=
 run_from= use_option= timeout_ms= max_timeouts= group= signature= suite=
 unset TURTLE_GROUP_ID TURTLE_SIGNATURE_ID TURTLE_CIPHER_SUITE_ID
 bounded_count() {
@@ -112,7 +112,7 @@ while [ "$#" != 0 ]; do
     case $1 in
       --) shift; break;;
       --build-only) build_only=yes; shift; continue;;
-      --role|--task|--auth|--warmups|--repetitions|--credentials|--generate-credentials|--tcp-nodelay|--transport-hooks|--rtt-ms|--loss-pct|--timeout-ms|--max-consecutive-timeouts) run_options=yes;;
+      --role|--task|--auth|--warmups|--repetitions|--credentials|--generate-credentials|--tcp-nodelay|--transport-hooks|--initcwnd|--pcap-snaplen|--rtt-ms|--loss-pct|--timeout-ms|--max-consecutive-timeouts) run_options=yes;;
     esac
     [ "$#" -ge 2 ] || { usage >&2; exit 2; }
     case $1 in
@@ -120,6 +120,9 @@ while [ "$#" != 0 ]; do
       --warmups) warmups=$2;; --repetitions) repetitions=$2;; --out) out=$2;;
       --tcp-nodelay) nodelay=$2;;
       --transport-hooks) hooks=$2;;
+      --initcwnd) initcwnd=$(bounded_count "$1" "$2" 1000);;
+      --pcap-snaplen)
+        case $2 in 0) pcap_snaplen=0;; *) pcap_snaplen=$(bounded_count "$1" "$2" 65535);; esac;;
       --rtt-ms) rtt=$2;; --loss-pct) loss=$2;;
       --timeout-ms) timeout_ms=$(bounded_count "$1" "$2" 2147483647);;
       --max-consecutive-timeouts) max_timeouts=$(bounded_count "$1" "$2" 100000);;
@@ -166,8 +169,10 @@ if [ -z "$build_only" ]; then
     case $credential_option in
         --credentials) credentials=$(sh "$root/tools/reuse-build.sh" credential-dir "$auth" "$credentials");;
         --generate-credentials)
-            [ "${signature:-1027}" = 1027 ] || { echo 'Test credentials require the ECDSA P-256 signature.' >&2; exit 2; }
-            dispatch=run-generate;;
+            case ${signature:-1027} in
+                1027|2309) dispatch=run-generate;;
+                *) echo 'Test credentials require ECDSA P-256 (1027) or ML-DSA-65 (2309).' >&2; exit 2;;
+            esac;;
         *) echo 'Benchmark runs require --credentials DIR or --generate-credentials NEW_DIR.' >&2; exit 2;;
     esac
 fi
@@ -183,6 +188,8 @@ run_locked() {
     unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH LD_DEBUG LD_DEBUG_OUTPUT
     export TURTLE_TCP_NODELAY=$nodelay
     export TURTLE_TRANSPORT_HOOKS=$hooks
+    export TURTLE_INITCWND=$initcwnd
+    if [ -n "$pcap_snaplen" ]; then export TURTLE_PCAP_SNAPLEN=$pcap_snaplen; else unset TURTLE_PCAP_SNAPLEN; fi
     # Verify with trusted checkout code before handing this PID (and lock)
     # to a sealed binary. The checker owns hashing until it can exec.
     set -- "$role" "$task" "$auth" "$warmups" "$repetitions" "$credentials" "$rtt" "$loss"

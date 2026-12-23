@@ -7,8 +7,8 @@ namespace turtle::submission {
 inline constexpr int role_control_fd = 3;
 
 enum class ControlReply {
-  absent, invalid, ready, armed, done, native_error, metrics_error, task_evidence_error,
-  native_publication_error
+  absent, invalid, ready, armed, setup_retry, done, native_error, metrics_error,
+  task_evidence_error, native_publication_error
 };
 
 struct ReplyWord {
@@ -18,6 +18,7 @@ struct ReplyWord {
 
 inline constexpr ReplyWord reply_words[] = {
     {ControlReply::ready, "READY"}, {ControlReply::armed, "ARMED"},
+    {ControlReply::setup_retry, "SETUP_RETRY"},
     {ControlReply::done, "DONE"}, {ControlReply::native_error, "ERROR"},
     {ControlReply::metrics_error, "METRICS_ERROR"},
     {ControlReply::task_evidence_error, "EVIDENCE_ERROR"},

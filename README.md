@@ -58,8 +58,11 @@ A blank `wall_ns` means no verified latency, not zero time. Read `cases.csv` for
 | [`--task`](#message-order-by-task) | S0 handshake; S1 client sends; S2 server greets; S3 request/reply; S4 greeting and request/reply; or `all` | S3 |
 | `--role` | `client`, `server`, or `both` (separate cases, never simultaneous instrumentation) | client |
 | `--auth` | `server`, `mtls`, or `both` | server |
-| [Credentials](docs/submission.md#credentials) | `--credentials DIR` uses existing files; `--generate-credentials NEW_DIR` creates a disposable P-256 set | Choose one for each run; neither is used with `--build-only` |
+| [Credentials](docs/submission.md#credentials) | `--credentials DIR` uses existing files; `--generate-credentials NEW_DIR` creates a disposable P-256 or ML-DSA-65 set matching `--signature` | Choose one for each run; neither is used with `--build-only` |
 | `--rtt-ms`, `--loss-pct` | Added round-trip delay and per-direction packet-loss probability, alone or together | 0 ms, 0% on the same veth |
+| `--initcwnd` | Initial TCP congestion window (in segments) configured on both endpoints' `veth` route | 10 |
+| `--transport-hooks` | `on` attaches detachable socket callbacks for stage decomposition and plaintext Hello wire checks; `off` runs uninstrumented default-socket trials | `on` |
+| `--pcap-snaplen` | Optionally capture `turt0.pcap` (`0` = full packet, `120` = headers) inside the client namespace over the sample window | disabled |
 | `--warmups` | Warm-up connections required before sampling with each new process pair | 5 |
 | `--repetitions` | Number of verified latency samples to collect per case, not number of attempts | 2 |
 | `--timeout-ms` | Maximum time per warm-up or sample attempt, including TCP setup, TLS, app work and evidence handoff | 65,000 ms |
@@ -149,6 +152,12 @@ cmake --build "$work/framework"
 This compiles the controller and the role objects. It does not link TLS roles or run a benchmark; use `./bench.sh` for that.
 
 - [Controller](src/controller/main.cpp): expands run options into cases. The [case runner](src/controller/case_run.hpp) supervises the role pairs and collects samples from [verified evidence](src/controller/assessment.hpp).
+- [Stage decomposition](src/controller/decompose.hpp): partitions verified callback-enabled trials into `F1`, `F2`, `F3`, and `App` stage intervals via [`tools/decompose-stages.sh`](tools/decompose-stages.sh).
+- [Paper reproduction](tools/reproduce-paper.sh): builds OpenSSL, GnuTLS (`leancrypto`), and wolfSSL (default and grouped) from upstream sources and runs the full validation, lossless, intervention, and packet-loss suites.
 - [Task definitions](src/benchmark/task.hpp) and [role execution](src/role/trial.hpp): define the tasks and drive the TLS and application operations.
 - [Measurement](src/measure/): captures role-local wall time and TLS transport calls. The [role publisher](src/role/publication.hpp) writes the evidence.
 - [Network](src/network/network.cpp): sets up the private veth path and checks applied impairments and sample-window counters.
+
+## AI-Assisted Development Disclosure
+
+Generative AI coding and research assistants (including Google Antigravity / Gemini, OpenAI Codex, and Anthropic Claude) were used under the authors' direction during the development, testing, and documentation of TURTLE, its example C library adapters, and its benchmark reproduction scripts. All source code, build recipes, and verification checks were reviewed, validated, and tested by the authors.
